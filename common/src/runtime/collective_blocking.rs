@@ -295,6 +295,31 @@ impl OsUContext {
         const REDUCE_TAG: u64 = 0xBADC0DE1;
         const TAG_MASK: u64 = u64::MAX;
 
+        let mut gathered = vec![0u8; msg_size * size];
+        let my_offset = rank * msg_size;
+        gathered[my_offset..my_offset + msg_size].copy_from_slice(sendbuf);
+
+        // Post every recv before any send: above the rendezvous threshold a
+        // blocking send cannot finish until the peer posts its matching
+        // recv, so a send-first order deadlocks symmetric collectives.
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
+        for peer in 0..size {
+            if peer == rank {
+                recv_reqs.push(None);
+                continue;
+            }
+            let buf = vec![0u8; msg_size];
+            match worker.tag_recv(buf, REDUCE_TAG, TAG_MASK, &tag_param) {
+                Ok(Completion::Pending(req)) => recv_reqs.push(Some(req)),
+                Ok(Completion::Immediate((data, _info))) => {
+                    let peer_offset = peer * msg_size;
+                    gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
+                    recv_reqs.push(None);
+                }
+                Err(_) => recv_reqs.push(None),
+            }
+        }
+
         for peer in 0..size {
             if peer != rank {
                 send_blocking(
@@ -308,19 +333,14 @@ impl OsUContext {
             }
         }
 
-        let mut gathered = vec![0u8; msg_size * size];
-        let my_offset = rank * msg_size;
-        gathered[my_offset..my_offset + msg_size].copy_from_slice(sendbuf);
-
-        let mut recv_buf = vec![0u8; msg_size];
         for peer in 0..size {
-            if peer != rank {
-                let (data, _info) =
-                    recv_blocking(worker, recv_buf, REDUCE_TAG, TAG_MASK, &tag_param)
-                        .expect("reduce recv");
-                recv_buf = data;
+            if peer == rank {
+                continue;
+            }
+            if let Some(req) = recv_reqs[peer].take() {
+                let (data, _info) = recv_wait(worker, req);
                 let peer_offset = peer * msg_size;
-                gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&recv_buf);
+                gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
             }
         }
 
@@ -358,6 +378,27 @@ impl OsUContext {
         let my_offset = rank * msg_size;
         recvbuf[my_offset..my_offset + msg_size].copy_from_slice(sendbuf);
 
+        // Post every recv before any send: above the rendezvous threshold a
+        // blocking send cannot finish until the peer posts its matching
+        // recv, so a send-first order deadlocks symmetric collectives.
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
+        for peer in 0..size {
+            if peer == rank {
+                recv_reqs.push(None);
+                continue;
+            }
+            let buf = vec![0u8; msg_size];
+            match worker.tag_recv(buf, ALLGATHER_TAG, TAG_MASK, &tag_param) {
+                Ok(Completion::Pending(req)) => recv_reqs.push(Some(req)),
+                Ok(Completion::Immediate((data, _info))) => {
+                    let peer_offset = peer * msg_size;
+                    recvbuf[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
+                    recv_reqs.push(None);
+                }
+                Err(_) => recv_reqs.push(None),
+            }
+        }
+
         for peer in 0..size {
             if peer != rank {
                 send_blocking(
@@ -371,15 +412,14 @@ impl OsUContext {
             }
         }
 
-        let mut recv_buf = vec![0u8; msg_size];
         for peer in 0..size {
-            if peer != rank {
-                let (data, _info) =
-                    recv_blocking(worker, recv_buf, ALLGATHER_TAG, TAG_MASK, &tag_param)
-                        .expect("allgather recv");
-                recv_buf = data;
+            if peer == rank {
+                continue;
+            }
+            if let Some(req) = recv_reqs[peer].take() {
+                let (data, _info) = recv_wait(worker, req);
                 let peer_offset = peer * msg_size;
-                recvbuf[peer_offset..peer_offset + msg_size].copy_from_slice(&recv_buf);
+                recvbuf[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
             }
         }
     }
@@ -400,6 +440,30 @@ impl OsUContext {
         const ALLTOALL_TAG: u64 = 0xBADC0DE3;
         const TAG_MASK: u64 = u64::MAX;
 
+        // Post every recv before any send: above the rendezvous threshold a
+        // blocking send cannot finish until the peer posts its matching
+        // recv, so a send-first order deadlocks symmetric collectives.
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
+        for peer in 0..size {
+            if peer == rank {
+                let my_offset = rank * msg_size;
+                recvbuf[my_offset..my_offset + msg_size]
+                    .copy_from_slice(&sendbuf[my_offset..my_offset + msg_size]);
+                recv_reqs.push(None);
+                continue;
+            }
+            let buf = vec![0u8; msg_size];
+            match worker.tag_recv(buf, ALLTOALL_TAG, TAG_MASK, &tag_param) {
+                Ok(Completion::Pending(req)) => recv_reqs.push(Some(req)),
+                Ok(Completion::Immediate((data, _info))) => {
+                    let peer_offset = peer * msg_size;
+                    recvbuf[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
+                    recv_reqs.push(None);
+                }
+                Err(_) => recv_reqs.push(None),
+            }
+        }
+
         for peer in 0..size {
             if peer != rank {
                 let piece = &sendbuf[peer * msg_size..(peer + 1) * msg_size];
@@ -414,19 +478,14 @@ impl OsUContext {
             }
         }
 
-        let mut recv_buf = vec![0u8; msg_size];
         for peer in 0..size {
-            if peer != rank {
-                let (data, _info) =
-                    recv_blocking(worker, recv_buf, ALLTOALL_TAG, TAG_MASK, &tag_param)
-                        .expect("alltoall recv");
-                recv_buf = data;
+            if peer == rank {
+                continue;
+            }
+            if let Some(req) = recv_reqs[peer].take() {
+                let (data, _info) = recv_wait(worker, req);
                 let peer_offset = peer * msg_size;
-                recvbuf[peer_offset..peer_offset + msg_size].copy_from_slice(&recv_buf);
-            } else {
-                let my_offset = rank * msg_size;
-                recvbuf[my_offset..my_offset + msg_size]
-                    .copy_from_slice(&sendbuf[my_offset..my_offset + msg_size]);
+                recvbuf[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
             }
         }
     }
@@ -896,6 +955,26 @@ impl OsUContext {
         const TAG: u64 = 0xBADC0DEA;
         const TAG_MASK: u64 = u64::MAX;
 
+        // Post both recvs before either send: above the rendezvous
+        // threshold a blocking send cannot finish until the peer posts its
+        // matching recv, so a send-first order deadlocks the ring.
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> =
+            Vec::with_capacity(neighbors.len());
+        for (neighbor_idx, _src) in neighbors.iter().enumerate() {
+            let buf = vec![0u8; msg_size];
+            match worker.tag_recv(buf, TAG, TAG_MASK, &tag_param) {
+                Ok(Completion::Pending(req)) => recv_reqs.push(Some(req)),
+                Ok(Completion::Immediate((data, _info))) => {
+                    let offset = neighbor_idx * msg_size;
+                    let end = (offset + msg_size).min(recvbuf.len());
+                    let copy_len = (end - offset).min(data.len());
+                    recvbuf[offset..offset + copy_len].copy_from_slice(&data[..copy_len]);
+                    recv_reqs.push(None);
+                }
+                Err(_) => recv_reqs.push(None),
+            }
+        }
+
         // Send to both neighbors
         for &dst in &neighbors {
             send_blocking(
@@ -908,15 +987,15 @@ impl OsUContext {
             .expect("neighbor_allgather send");
         }
 
-        // Receive from both neighbors
+        // Wait for the posted recvs and copy into place
         for (neighbor_idx, _src) in neighbors.iter().enumerate() {
-            let offset = neighbor_idx * msg_size;
-            let end = (offset + msg_size).min(recvbuf.len());
-            let (recv_buf, _info) =
-                recv_blocking(worker, vec![0u8; msg_size], TAG, TAG_MASK, &tag_param)
-                    .expect("neighbor_allgather recv");
-            let copy_len = (end - offset).min(recv_buf.len());
-            recvbuf[offset..offset + copy_len].copy_from_slice(&recv_buf[..copy_len]);
+            if let Some(req) = recv_reqs[neighbor_idx].take() {
+                let (recv_buf, _info) = recv_wait(worker, req);
+                let offset = neighbor_idx * msg_size;
+                let end = (offset + msg_size).min(recvbuf.len());
+                let copy_len = (end - offset).min(recv_buf.len());
+                recvbuf[offset..offset + copy_len].copy_from_slice(&recv_buf[..copy_len]);
+            }
         }
     }
 
@@ -954,6 +1033,28 @@ impl OsUContext {
         const TAG: u64 = 0xBADC0DEB;
         const TAG_MASK: u64 = u64::MAX;
 
+        // Post both recvs before either send: above the rendezvous
+        // threshold a blocking send cannot finish until the peer posts its
+        // matching recv, so a send-first order deadlocks the ring.
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> =
+            Vec::with_capacity(neighbors.len());
+        for (neighbor_idx, _src) in neighbors.iter().enumerate() {
+            let len = recv_counts.get(neighbor_idx).copied().unwrap_or(0);
+            let buf = vec![0u8; len];
+            match worker.tag_recv(buf, TAG, TAG_MASK, &tag_param) {
+                Ok(Completion::Pending(req)) => recv_reqs.push(Some(req)),
+                Ok(Completion::Immediate((data, _info))) => {
+                    let offset = recv_displs.get(neighbor_idx).copied().unwrap_or(0);
+                    let copy_len = len.min(recvbuf.len().saturating_sub(offset));
+                    if copy_len > 0 {
+                        recvbuf[offset..offset + copy_len].copy_from_slice(&data[..copy_len]);
+                    }
+                    recv_reqs.push(None);
+                }
+                Err(_) => recv_reqs.push(None),
+            }
+        }
+
         // Send to both neighbors
         for &dst in &neighbors {
             let len = send_count.min(sendbuf.len());
@@ -967,16 +1068,16 @@ impl OsUContext {
             .expect("neighbor_allgatherv send");
         }
 
-        // Receive from both neighbors with variable counts/displacements
+        // Wait for the posted recvs and copy into place
         for (neighbor_idx, _src) in neighbors.iter().enumerate() {
             let len = recv_counts.get(neighbor_idx).copied().unwrap_or(0);
             let offset = recv_displs.get(neighbor_idx).copied().unwrap_or(0);
-            let (recv_buf, _info) =
-                recv_blocking(worker, vec![0u8; len], TAG, TAG_MASK, &tag_param)
-                    .expect("neighbor_allgatherv recv");
-            let copy_len = len.min(recvbuf.len().saturating_sub(offset));
-            if copy_len > 0 {
-                recvbuf[offset..offset + copy_len].copy_from_slice(&recv_buf[..copy_len]);
+            if let Some(req) = recv_reqs[neighbor_idx].take() {
+                let (recv_buf, _info) = recv_wait(worker, req);
+                let copy_len = len.min(recvbuf.len().saturating_sub(offset));
+                if copy_len > 0 {
+                    recvbuf[offset..offset + copy_len].copy_from_slice(&recv_buf[..copy_len]);
+                }
             }
         }
     }
@@ -1004,6 +1105,26 @@ impl OsUContext {
         const TAG: u64 = 0xBADC0DEC;
         const TAG_MASK: u64 = u64::MAX;
 
+        // Post both recvs before either send: above the rendezvous
+        // threshold a blocking send cannot finish until the peer posts its
+        // matching recv, so a send-first order deadlocks the ring.
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> =
+            Vec::with_capacity(neighbors.len());
+        for (neighbor_idx, _src) in neighbors.iter().enumerate() {
+            let buf = vec![0u8; msg_size];
+            match worker.tag_recv(buf, TAG, TAG_MASK, &tag_param) {
+                Ok(Completion::Pending(req)) => recv_reqs.push(Some(req)),
+                Ok(Completion::Immediate((data, _info))) => {
+                    let offset = neighbor_idx * msg_size;
+                    let end = (offset + msg_size).min(recvbuf.len());
+                    let copy_len = (end - offset).min(data.len());
+                    recvbuf[offset..offset + copy_len].copy_from_slice(&data[..copy_len]);
+                    recv_reqs.push(None);
+                }
+                Err(_) => recv_reqs.push(None),
+            }
+        }
+
         // Send to both neighbors (sendbuf[neighbor_idx * msg_size] goes to that neighbor)
         for (neighbor_idx, &dst) in neighbors.iter().enumerate() {
             let offset = neighbor_idx * msg_size;
@@ -1020,15 +1141,15 @@ impl OsUContext {
             }
         }
 
-        // Receive from both neighbors
+        // Wait for the posted recvs and copy into place
         for (neighbor_idx, _src) in neighbors.iter().enumerate() {
             let offset = neighbor_idx * msg_size;
             let end = (offset + msg_size).min(recvbuf.len());
-            let (recv_buf, _info) =
-                recv_blocking(worker, vec![0u8; msg_size], TAG, TAG_MASK, &tag_param)
-                    .expect("neighbor_alltoall recv");
-            let copy_len = (end - offset).min(recv_buf.len());
-            recvbuf[offset..offset + copy_len].copy_from_slice(&recv_buf[..copy_len]);
+            if let Some(req) = recv_reqs[neighbor_idx].take() {
+                let (recv_buf, _info) = recv_wait(worker, req);
+                let copy_len = (end - offset).min(recv_buf.len());
+                recvbuf[offset..offset + copy_len].copy_from_slice(&recv_buf[..copy_len]);
+            }
         }
     }
 
@@ -1071,6 +1192,28 @@ impl OsUContext {
         const TAG: u64 = 0xBADC0DED;
         const TAG_MASK: u64 = u64::MAX;
 
+        // Post both recvs before either send: above the rendezvous
+        // threshold a blocking send cannot finish until the peer posts its
+        // matching recv, so a send-first order deadlocks the ring.
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> =
+            Vec::with_capacity(neighbors.len());
+        for (neighbor_idx, _src) in neighbors.iter().enumerate() {
+            let len = recv_counts.get(neighbor_idx).copied().unwrap_or(0);
+            let buf = vec![0u8; len];
+            match worker.tag_recv(buf, TAG, TAG_MASK, &tag_param) {
+                Ok(Completion::Pending(req)) => recv_reqs.push(Some(req)),
+                Ok(Completion::Immediate((data, _info))) => {
+                    let offset = recv_displs.get(neighbor_idx).copied().unwrap_or(0);
+                    let copy_len = len.min(recvbuf.len().saturating_sub(offset));
+                    if copy_len > 0 {
+                        recvbuf[offset..offset + copy_len].copy_from_slice(&data[..copy_len]);
+                    }
+                    recv_reqs.push(None);
+                }
+                Err(_) => recv_reqs.push(None),
+            }
+        }
+
         // Send to both neighbors using variable counts/displacements
         for (neighbor_idx, &dst) in neighbors.iter().enumerate() {
             let src_off = send_displs.get(neighbor_idx).copied().unwrap_or(0);
@@ -1088,16 +1231,16 @@ impl OsUContext {
             }
         }
 
-        // Receive from both neighbors using variable counts/displacements
+        // Wait for the posted recvs and copy into place
         for (neighbor_idx, _src) in neighbors.iter().enumerate() {
             let len = recv_counts.get(neighbor_idx).copied().unwrap_or(0);
             let offset = recv_displs.get(neighbor_idx).copied().unwrap_or(0);
-            let (recv_buf, _info) =
-                recv_blocking(worker, vec![0u8; len], TAG, TAG_MASK, &tag_param)
-                    .expect("neighbor_alltoallv recv");
-            let copy_len = len.min(recvbuf.len().saturating_sub(offset));
-            if copy_len > 0 {
-                recvbuf[offset..offset + copy_len].copy_from_slice(&recv_buf[..copy_len]);
+            if let Some(req) = recv_reqs[neighbor_idx].take() {
+                let (recv_buf, _info) = recv_wait(worker, req);
+                let copy_len = len.min(recvbuf.len().saturating_sub(offset));
+                if copy_len > 0 {
+                    recvbuf[offset..offset + copy_len].copy_from_slice(&recv_buf[..copy_len]);
+                }
             }
         }
     }

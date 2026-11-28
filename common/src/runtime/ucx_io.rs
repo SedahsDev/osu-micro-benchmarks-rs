@@ -43,6 +43,9 @@ pub fn send_blocking<D: OwnedBuf>(
 }
 
 /// Drain an in-flight tag send until its buffer comes back.
+///
+/// Panics if the send completes with an error status (the buffer is
+/// dropped with the failed request; see the fail-safe on drop).
 pub fn send_wait<'w, D: OwnedBuf>(worker: &Worker, pending: OwningRequest<'w, D>) -> D {
     let mut pending = pending;
     loop {
@@ -104,7 +107,10 @@ pub fn flush_blocking(worker: &Worker, param: &RequestParam) {
             let mut pending = pending;
             loop {
                 match pending.try_complete() {
-                    Ok(_) => break,
+                    Ok(Ok(())) => break,
+                    // A flush that completes with an error status is a
+                    // failure, not a success (same contract as send_wait).
+                    Ok(Err(failed)) => panic!("worker flush failed: {}", failed),
                     Err(in_flight) => {
                         pending = in_flight;
                         worker.progress();
