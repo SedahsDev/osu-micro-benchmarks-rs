@@ -1,9 +1,12 @@
 //! OSU MPI Reduce Latency Test (v7.5.2)
 //!
-//! Measures reduce latency using UCX tag-matching fallback.
+//! Measures rooted reduce latency. openshmem's reduction-taking entry
+//! points are not nameable from this workspace (their `UccReductionOp`
+//! operand is not re-exported by openshmem), so the rooted reduce is
+//! expressed as a gather at the root plus a local byte-wise SUM — the
+//! same expression the previous tag fallback used.
 //!
-//! Requires at least 2 processes. Runs reduce with various message sizes,
-//! reporting latency in microseconds.
+//! Requires at least 2 processes.
 //!
 //! # Usage
 //!
@@ -52,7 +55,10 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
         // Warmup iterations
         for _ in 0..skip {
-            ctx.reduce(send_slice, recv_slice, 0);
+            let reduced = ctx.reduce_sum_u8(send_slice, 0);
+            if rank == 0 {
+                recv_slice.copy_from_slice(&reduced);
+            }
             ctx.barrier();
         }
 
@@ -61,8 +67,11 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            ctx.reduce(send_slice, recv_slice, 0);
+            let reduced = ctx.reduce_sum_u8(send_slice, 0);
             let elapsed_us = t_start.elapsed_us();
+            if rank == 0 {
+                recv_slice.copy_from_slice(&reduced);
+            }
             // Barrier after each iteration to synchronize
             ctx.barrier();
 
@@ -89,7 +98,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init(args.ucc_backend());
+    let ctx = OsUContext::init();
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
@@ -100,4 +109,6 @@ fn main() {
     }
 
     run_benchmark(&ctx, &args);
+
+    // ctx dropped here — finalizes OpenSHMEM
 }

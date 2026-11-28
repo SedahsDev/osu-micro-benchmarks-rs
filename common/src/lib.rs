@@ -1,7 +1,8 @@
 //! Shared utilities for the OSU Micro-Benchmarks Rust reimplementation.
 //!
 //! Provides CLI argument parsing, output formatting, timing utilities,
-//! runtime initialization (PMIx/UCX/UCC), and library path helpers.
+//! runtime initialization (OpenSHMEM: PMIx bootstrap, UCX transport,
+//! symmetric heap, UCC collectives), and library path helpers.
 
 pub mod cli;
 pub mod device;

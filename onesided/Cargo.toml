@@ -6,4 +6,4 @@ description = "One-sided RMA benchmarks for OSU Micro-Benchmarks in Rust"
 
 [dependencies]
 osu-common = { workspace = true }
-ucx-sys = { workspace = true }
+openshmem = { workspace = true }

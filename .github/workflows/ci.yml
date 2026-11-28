@@ -107,7 +107,7 @@ jobs:
       - name: Check osu-common (incl. tests)
         run: cargo check -p osu-common --tests
 
-      - name: Check workspace with the openshmem feature
-        # #15: the OpenSHMEM routing layer and its optional dependency are
-        # opt-in; build them too so the gated path stays compiling.
-        run: cargo check -p osu-collective --features openshmem --all-targets
+      - name: Check osu-collective (incl. tests)
+        # openshmem is the only comms dependency now, so the whole workspace
+        # builds the OpenSHMEM path unconditionally.
+        run: cargo check -p osu-collective --tests

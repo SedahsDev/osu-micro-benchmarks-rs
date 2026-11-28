@@ -1,7 +1,13 @@
 //! OSU MPI_Put Latency Test
 //!
-//! Measures one-sided Put latency using UCX RMA primitives.
-//! Uses fence-based synchronization (flush) to match MPI_Win_fence semantics.
+//! Measures one-sided Put latency using OpenSHMEM RMA primitives.
+//!
+//! The RMA target is a symmetric-heap window (`shmem_malloc`-style): every
+//! PE allocates the same-sized window, so a byte offset from the heap base
+//! addresses the partner's copy directly. `rma::putmem` is a blocking put —
+//! it drives the transfer to completion internally (OpenSHMEM's progress
+//! guarantee), matching the "post + wait" latency the C reference measures
+//! with `MPI_Put` + `MPI_Win_flush`.
 //!
 //! Requires exactly 2 processes.
 //!
@@ -11,18 +17,19 @@
 //! prterun -np 2 ./target/release/osu_put_latency
 //! ```
 
+use openshmem::rma;
 use osu_common::cli::{CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::OsUContext;
+use osu_common::runtime::{OsUContext, SymWindow};
 use osu_common::timing::{TimingResult, Wtime};
 use std::io;
 use std::process;
 
 /// Run the Put latency benchmark.
 ///
-/// Rank 0 performs RMA Put to Rank 1's registered memory region.
-/// Uses flush for fence-like synchronization.
-fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
+/// Rank 0 puts to Rank 1's symmetric window; Rank 1 is passive (the fence
+/// sync model — the target performs no per-iteration work).
+fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     let rank = ctx.rank();
     let size = ctx.size();
 
@@ -34,53 +41,24 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     }
 
     let partner = 1 - rank;
-    let ep = ctx.endpoint(partner);
-    let worker = ctx.worker();
-
-    // Unpack the peers' remote keys once (a live RemoteKey borrows its
-    // endpoint; hold `keys` for as long as RMA/AMO operations are issued).
-    let keys = ctx.unpack_remote_keys();
-
-    let rma_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
-    let flush_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
+    let target = win.offset();
 
     for msg_size in message_sizes(args) {
         let iterations = args.get_iterations(msg_size);
         let skip = args.get_skip(msg_size);
 
-        // Allocate send buffer
+        // Allocate send buffer with a pattern
         let mut send_buf = vec![0u8; msg_size];
-        // Fill with pattern for debugging
         for (i, byte) in send_buf.iter_mut().enumerate() {
             *byte = (i % 256) as u8;
         }
-
-        let remote_addr = ctx.remote_mem_addr(partner);
-        let rkey = keys
-            .rkey(partner)
-            .expect("RMA context required for one-sided benchmark");
 
         let mut result = TimingResult::new();
 
         // Skip warmup iterations
         for _ in 0..skip {
             if rank == 0 {
-                // Sender: flush -> put -> flush (fence semantics)
-                flush_blocking(worker, &flush_param);
-                send_buf = osu_common::runtime::rma_put_blocking(
-                    ep,
-                    worker,
-                    send_buf,
-                    remote_addr,
-                    rkey,
-                    &rma_param,
-                )
-                .expect("rma_put");
-                flush_blocking(worker, &flush_param);
-            } else {
-                // Target: flush -> flush (fence on both sides)
-                flush_blocking(worker, &flush_param);
-                flush_blocking(worker, &flush_param);
+                do_put(partner, target, &send_buf);
             }
         }
 
@@ -88,20 +66,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         for _ in 0..iterations {
             let start = Wtime::new();
             if rank == 0 {
-                flush_blocking(worker, &flush_param);
-                send_buf = osu_common::runtime::rma_put_blocking(
-                    ep,
-                    worker,
-                    send_buf,
-                    remote_addr,
-                    rkey,
-                    &rma_param,
-                )
-                .expect("rma_put");
-                flush_blocking(worker, &flush_param);
-            } else {
-                flush_blocking(worker, &flush_param);
-                flush_blocking(worker, &flush_param);
+                do_put(partner, target, &send_buf);
             }
             let elapsed = start.elapsed_us();
             result.add(elapsed);
@@ -122,21 +87,18 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     }
 }
 
-/// Flush the worker until all outstanding operations complete.
-fn flush_blocking(worker: &ucx_sys::worker::Worker, param: &ucx_sys::RequestParam) {
-    osu_common::runtime::flush_blocking(worker, param);
+/// Blocking put of `buf` into the partner's window at offset `target`.
+fn do_put(partner: usize, target: usize, buf: &[u8]) {
+    rma::putmem(partner, buf, target).expect("shmem putmem");
 }
 
 fn main() {
     let args = CliArgs::parse();
 
-    // Allocate a target buffer for RMA registration
-    // The buffer needs to be large enough for the max message size
-    let max_size = args.max_message_size;
-    let mut rma_target = vec![0u8; max_size];
-
-    // Create the unified runtime context with RMA support
-    let ctx = OsUContext::init_with_rma(args.ucc_backend(), Some(&mut rma_target));
+    // The symmetric window must hold the largest message
+    let window_bytes = args.max_message_size;
+    let ctx = OsUContext::init_with_heap(window_bytes);
+    let win = SymWindow::alloc(window_bytes);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
@@ -146,5 +108,5 @@ fn main() {
         output::print_latency_header(&mut out);
     }
 
-    run_benchmark(&ctx, &args);
+    run_benchmark(&ctx, &win, &args);
 }

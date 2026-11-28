@@ -1,9 +1,10 @@
 //! OSU MPI Alltoall Latency Test (v7.5.2)
 //!
-//! Measures alltoall latency using UCX tag-matching fallback.
+//! Measures all-to-all exchange latency on the OpenSHMEM UCC alltoall
+//! (`openshmem::coll::alltoall`); each rank sends `msg_size` bytes to
+//! every rank and receives the same in source-rank order.
 //!
-//! Requires at least 2 processes. Runs alltoall with various message sizes,
-//! reporting latency in microseconds.
+//! Requires at least 2 processes.
 //!
 //! # Usage
 //!
@@ -55,7 +56,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
         // Warmup iterations
         for _ in 0..skip {
-            ctx.alltoall(send_slice, recv_slice, msg_size);
+            let exchanged = ctx.alltoall(send_slice);
+            recv_slice.copy_from_slice(&exchanged);
             ctx.barrier();
         }
 
@@ -64,8 +66,9 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            ctx.alltoall(send_slice, recv_slice, msg_size);
+            let exchanged = ctx.alltoall(send_slice);
             let elapsed_us = t_start.elapsed_us();
+            recv_slice.copy_from_slice(&exchanged);
             // Barrier after each iteration to synchronize
             ctx.barrier();
 
@@ -92,7 +95,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init(args.ucc_backend());
+    let ctx = OsUContext::init();
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
@@ -107,4 +110,6 @@ fn main() {
     }
 
     run_benchmark(&ctx, &args);
+
+    // ctx dropped here — finalizes OpenSHMEM
 }

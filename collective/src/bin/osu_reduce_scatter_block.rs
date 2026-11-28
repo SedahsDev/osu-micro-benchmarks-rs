@@ -1,10 +1,20 @@
 //! OSU MPI Reduce_scatter_block Latency Test (v7.5.2)
 //!
-//! Measures reduce_scatter_block latency using UCX tag-matching fallback.
+//! Measures reduce-scatter latency with uniform blocks. openshmem's
+//! reduction-taking entry points are not nameable from this workspace
+//! (their `UccReductionOp` operand is not re-exported by openshmem), so
+//! the operation is expressed as an allgather plus a local byte-wise
+//! SUM, keeping this rank's block — the same expression the previous
+//! tag fallback used.
 //!
-//! Requires at least 2 processes. All ranks send `msg_size` bytes;
-//! each rank receives `msg_size / numprocs` bytes (element-wise SUM).
-
+//! Requires at least 2 processes. `msg_size` must be divisible by the
+//! number of processes.
+//!
+//! # Usage
+//!
+//! ```bash
+//! prterun -np 2 ./target/release/osu_osu_reduce_scatter_block
+//! ```
 use osu_common::cli::{CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
 use osu_common::runtime::OsUContext;
@@ -12,7 +22,7 @@ use osu_common::timing::Wtime;
 use std::io;
 use std::process;
 
-/// Run the reduce_scatter_block latency benchmark.
+/// Run the reduce-scatter latency benchmark.
 fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     let rank = ctx.rank();
     let size = ctx.size();
@@ -51,7 +61,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
         // Warmup iterations
         for _ in 0..skip {
-            ctx.reduce_scatter_block(send_slice, recv_slice, msg_size);
+            let block = ctx.reduce_scatter_sum_u8(send_slice);
+            recv_slice.copy_from_slice(&block);
             ctx.barrier();
         }
 
@@ -60,14 +71,16 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            ctx.reduce_scatter_block(send_slice, recv_slice, msg_size);
+            let block = ctx.reduce_scatter_sum_u8(send_slice);
             let elapsed_us = t_start.elapsed_us();
+            recv_slice.copy_from_slice(&block);
             ctx.barrier();
             timer += elapsed_us;
         }
 
         let latency = timer / iterations as f64;
 
+        // Reduce to get min/max/avg across all ranks
         let min_time = ctx.allreduce_min_f64(latency);
         let max_time = ctx.allreduce_max_f64(latency);
         let sum_time = ctx.allreduce_sum_f64(latency);
@@ -84,18 +97,22 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
 fn main() {
     let args = CliArgs::parse();
-    let ctx = OsUContext::init(args.ucc_backend());
 
+    let ctx = OsUContext::init();
+
+    // Print header (only rank 0)
     if ctx.rank() == 0 {
         let stdout = io::stdout();
         let mut out = stdout.lock();
         output::print_header(
             &mut out,
-            "Reduce_scatter_block Latency",
-            BenchmarkType::Latency,
+            "Reduce Scatter Block Latency",
+            BenchmarkType::CollectiveLatency,
         );
         output::print_latency_header(&mut out);
     }
 
     run_benchmark(&ctx, &args);
+
+    // ctx dropped here — finalizes OpenSHMEM
 }

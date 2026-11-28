@@ -6,10 +6,4 @@ description = "Collective benchmarks for OSU Micro-Benchmarks in Rust"
 
 [dependencies]
 osu-common = { workspace = true }
-ucx-sys = { workspace = true }
-ucc = { workspace = true }
-
-[features]
-# Forward the OpenSHMEM routing layer flag into osu-common (#15). Off by
-# default: `cargo build -p osu-collective --features openshmem` opts in.
-openshmem = ["osu-common/openshmem"]
+openshmem = { workspace = true }

@@ -1,9 +1,16 @@
 //! OSU MPI Scatter Latency Test (v7.5.2)
 //!
-//! Measures scatter latency using UCX tag-matching fallback.
+//! Measures scatter latency on the OpenSHMEM UCC scatter
+//! (`openshmem::coll::scatter`, expressed by openshmem as a uniform-block
+//! broadcast); each rank receives its own `msg_size`-byte block.
 //!
-//! Requires at least 2 processes. Root sends `msg_size * numprocs` bytes;
-//! each rank receives `msg_size` bytes.
+//! Requires at least 2 processes.
+//!
+//! # Usage
+//!
+//! ```bash
+//! prterun -np 2 ./target/release/osu_scatter
+//! ```
 
 use osu_common::cli::{CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
@@ -24,8 +31,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         process::exit(1);
     }
 
-    let max_buf_size = args.max_message_size * size;
-    let mut sendbuf = vec![0u8; max_buf_size];
+    let max_buf_size = args.max_message_size;
+    let mut sendbuf = vec![0u8; max_buf_size * size];
     let mut recvbuf = vec![0u8; args.max_message_size];
 
     ctx.barrier();
@@ -34,19 +41,25 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let iterations = args.get_iterations(msg_size);
         let skip = args.get_skip(msg_size);
 
-        // Initialize send buffer on root
+        // Initialize send buffer on root — every rank's block
         if rank == 0 {
             for (i, item) in sendbuf.iter_mut().enumerate().take(msg_size * size) {
                 *item = (i % 256) as u8;
             }
         }
 
-        let send_slice = &sendbuf[..msg_size * size];
+        // Only the root contributes the full scatter source
+        let root_send: &[u8] = if rank == 0 {
+            &sendbuf[..msg_size * size]
+        } else {
+            &[]
+        };
         let recv_slice = &mut recvbuf[..msg_size];
 
         // Warmup iterations
         for _ in 0..skip {
-            ctx.scatter(send_slice, recv_slice, msg_size, 0);
+            let block = ctx.scatter(root_send, msg_size, 0);
+            recv_slice.copy_from_slice(&block);
             ctx.barrier();
         }
 
@@ -55,14 +68,16 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            ctx.scatter(send_slice, recv_slice, msg_size, 0);
+            let block = ctx.scatter(root_send, msg_size, 0);
             let elapsed_us = t_start.elapsed_us();
+            recv_slice.copy_from_slice(&block);
             ctx.barrier();
             timer += elapsed_us;
         }
 
         let latency = timer / iterations as f64;
 
+        // Reduce to get min/max/avg across all ranks
         let min_time = ctx.allreduce_min_f64(latency);
         let max_time = ctx.allreduce_max_f64(latency);
         let sum_time = ctx.allreduce_sum_f64(latency);
@@ -79,8 +94,10 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
 fn main() {
     let args = CliArgs::parse();
-    let ctx = OsUContext::init(args.ucc_backend());
 
+    let ctx = OsUContext::init();
+
+    // Print header (only rank 0)
     if ctx.rank() == 0 {
         let stdout = io::stdout();
         let mut out = stdout.lock();
@@ -93,4 +110,6 @@ fn main() {
     }
 
     run_benchmark(&ctx, &args);
+
+    // ctx dropped here — finalizes OpenSHMEM
 }

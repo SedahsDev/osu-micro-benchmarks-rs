@@ -202,9 +202,10 @@ impl DeviceBuffer {
         self.kind
     }
 
-    /// The UCX memory type for this buffer, for `RequestParamBuilder::memory_type`.
-    pub fn ucx_memory_type(&self) -> ucx_sys::MemoryType {
-        self.kind.ucx_memory_type()
+    /// The memory type for this buffer, for the future device `*_ptr`
+    /// transfer entry points.
+    pub fn memory_type(&self) -> openshmem::device::MemoryType {
+        self.kind.memory_type()
     }
 
     /// Fill the whole buffer with `value` (device-side, asynchronous; call [`Self::synchronize`]).
@@ -284,13 +285,19 @@ mod tests {
     }
 
     #[test]
-    fn mem_kind_maps_to_ucx_memory_type() {
-        assert_eq!(MemKind::Device.ucx_memory_type(), ucx_sys::MemoryType::Cuda);
+    fn mem_kind_maps_to_the_memory_type_seam() {
         assert_eq!(
-            MemKind::Managed.ucx_memory_type(),
-            ucx_sys::MemoryType::CudaManaged
+            MemKind::Device.memory_type(),
+            openshmem::device::MemoryType::Cuda
         );
-        assert_eq!(MemKind::Host.ucx_memory_type(), ucx_sys::MemoryType::Host);
+        assert_eq!(
+            MemKind::Managed.memory_type(),
+            openshmem::device::MemoryType::CudaManaged
+        );
+        assert_eq!(
+            MemKind::Host.memory_type(),
+            openshmem::device::MemoryType::Host
+        );
     }
 
     #[test]
@@ -340,7 +347,10 @@ mod tests {
             managed.copy_from_slice(&payload).expect("h2d copy");
             managed.synchronize().expect("sync");
             assert_eq!(managed.to_vec().expect("d2h copy"), payload);
-            assert_eq!(managed.ucx_memory_type(), ucx_sys::MemoryType::CudaManaged);
+            assert_eq!(
+                managed.memory_type(),
+                openshmem::device::MemoryType::CudaManaged
+            );
         }
     }
 }

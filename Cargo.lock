@@ -281,9 +281,8 @@ dependencies = [
 name = "osu-collective"
 version = "0.1.0"
 dependencies = [
+ "openshmem",
  "osu-common",
- "ucc",
- "ucx-sys",
 ]
 
 [[package]]
@@ -291,41 +290,14 @@ name = "osu-common"
 version = "0.1.0"
 dependencies = [
  "clap",
- "libc",
  "openshmem",
- "pmix",
- "ucc",
- "ucx-sys",
-]
-
-[[package]]
-name = "osu-congestion"
-version = "0.1.0"
-dependencies = [
- "osu-common",
- "ucx-sys",
 ]
 
 [[package]]
 name = "osu-onesided"
 version = "0.1.0"
 dependencies = [
- "osu-common",
- "ucx-sys",
-]
-
-[[package]]
-name = "osu-pt2pt"
-version = "0.1.0"
-dependencies = [
- "osu-common",
- "ucx-sys",
-]
-
-[[package]]
-name = "osu-startup"
-version = "0.1.0"
-dependencies = [
+ "openshmem",
  "osu-common",
 ]
 
