@@ -14,6 +14,14 @@ defaults:
   run:
     working-directory: osu-micro-benchmarks-rs
 
+# Directory geometry: every repository below is checked out as a sibling
+# under $GITHUB_WORKSPACE —
+#   osu-micro-benchmarks-rs/ ucx-rs/ pmix-rs/ ucc-rs/ openshmem-rs/
+# The workspace's path dependencies (../ucx-rs, ../pmix-rs, ../ucc-rs,
+# ../openshmem-rs) resolve relative to osu-micro-benchmarks-rs/, i.e. to
+# these sibling checkouts. `defaults.run.working-directory` makes shell steps
+# run from inside the osu-micro-benchmarks-rs checkout.
+
 jobs:
   tier0:
     name: Tier 0 (workspace check)
@@ -47,7 +55,11 @@ jobs:
           path: ucc-rs
 
       - name: Check out openshmem-rs sibling path dependency
-        run: git clone --depth 1 https://github.com/SedahsDev/openshmem-rs.git ../openshmem-rs
+        uses: actions/checkout@v4
+        with:
+          repository: SedahsDev/openshmem-rs
+          ref: main
+          path: openshmem-rs
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -94,3 +106,4 @@ jobs:
 
       - name: Check osu-common (incl. tests)
         run: cargo check -p osu-common --tests
+
