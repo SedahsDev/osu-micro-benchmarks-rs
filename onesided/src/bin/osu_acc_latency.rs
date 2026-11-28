@@ -61,6 +61,10 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
             }
         }
 
+        // Hold the passive target PE here until the origin's warmup for
+        // this size is done — it must not race ahead through the sizes.
+        ctx.barrier();
+
         // Timed iterations
         for _ in 0..iterations {
             let start = Wtime::new();
@@ -70,6 +74,11 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
             let elapsed = start.elapsed_us();
             result.add(elapsed);
         }
+
+        // Keep the target PE in the job until the origin's timed window
+        // for this size completes; neither rank may drop the symmetric
+        // window or finalize while the other is still timing.
+        ctx.barrier();
 
         if rank == 0 {
             let stdout = io::stdout();

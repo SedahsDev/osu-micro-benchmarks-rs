@@ -14,7 +14,7 @@
 //! ```
 use osu_common::cli::CliArgs;
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::{OsUContext, OsURequest};
+use osu_common::runtime::{OsUContext, OsURequest, sum_blocks};
 use osu_common::timing::Wtime;
 use std::io;
 use std::process;
@@ -56,9 +56,15 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // No real dummy compute — just measure the overlap
         let comp_time = comp_start.elapsed_us();
 
-        // Wait time: wait for the non-blocking operation to complete
+        // Wait time: wait for the non-blocking operation to complete,
+        // then run the local byte-wise SUM combine at the root — the same
+        // expression the blocking reduce bins use — inside the timed wait.
         let wait_start = Wtime::new();
         request.wait();
+        let gathered = request.result::<u8>();
+        if gathered.len() == sendbuf.len() * size {
+            let _reduced = sum_blocks(&gathered, sendbuf.len(), size);
+        }
         let wait_time = wait_start.elapsed_us();
 
         let elapsed_us = t_start.elapsed_us();
@@ -90,7 +96,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let stdout = io::stdout();
         let mut out = stdout.lock();
         output::print_nbc_header(&mut out);
-        output::print_nbc_row(&mut out, 0, overlap, cpu_avg, comm_avg, wait_avg, init_avg);
+        output::print_nbc_row(&mut out, 8, overlap, cpu_avg, comm_avg, wait_avg, init_avg);
         output::print_newline(&mut out);
     }
 }

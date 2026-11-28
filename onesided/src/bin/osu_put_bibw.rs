@@ -59,6 +59,10 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
             do_put_window(partner, base, &send_slots, msg_size);
         }
 
+        // Hold the passive target PE here until the origin's warmup for
+        // this size is done — it must not race ahead through the sizes.
+        ctx.barrier();
+
         // Timed iterations — both ranks participate
         let mut total_us: f64 = 0.0;
         for _ in 0..iterations {
@@ -66,6 +70,11 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
             do_put_window(partner, base, &send_slots, msg_size);
             total_us += start.elapsed_us();
         }
+
+        // Collective sync before the bandwidth is reported: the target PE
+        // stays in the job until the origin's timed window completes (and,
+        // for bibw, both directions are known complete before the *2).
+        ctx.barrier();
 
         if rank == 0 {
             // Bidirectional: multiply by 2 since both directions contribute
@@ -81,7 +90,12 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     }
 }
 
-/// Post a full window of non-blocking puts, then drain it.
+/// Post a full window of non-blocking puts, drain it, then remotely
+/// complete it.
+///
+/// The `putmem_nb` waits only reach local completion; `quiet_pe` is the
+/// remote flush, so each rank's timed window includes its own direction
+/// being remotely complete.
 fn do_put_window(partner: usize, base: usize, slots: &[Vec<u8>], msg_size: usize) {
     let mut requests = Vec::with_capacity(slots.len());
     for (slot, buf) in slots.iter().enumerate() {
@@ -91,6 +105,7 @@ fn do_put_window(partner: usize, base: usize, slots: &[Vec<u8>], msg_size: usize
     for request in &mut requests {
         request.wait().expect("putmem_nb wait");
     }
+    rma::quiet_pe(partner).expect("shmem quiet_pe");
 }
 
 fn main() {

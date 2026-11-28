@@ -20,6 +20,6 @@ mod context;
 mod request;
 mod sym;
 
-pub use context::OsUContext;
+pub use context::{OsUContext, sum_blocks};
 pub use request::OsURequest;
 pub use sym::{SymWindow, reserve_symmetric_heap};

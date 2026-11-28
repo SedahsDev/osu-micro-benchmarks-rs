@@ -111,3 +111,15 @@ jobs:
         # openshmem is the only comms dependency now, so the whole workspace
         # builds the OpenSHMEM path unconditionally.
         run: cargo check -p osu-collective --tests
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build
+        run: cargo build --workspace
+
+      - name: Test
+        run: cargo test --workspace

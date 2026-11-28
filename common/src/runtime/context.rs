@@ -248,15 +248,14 @@ impl OsUContext {
         )
     }
 
-    /// Post a non-blocking allreduce of a single `u64` (SUM).
+    /// Post a non-blocking allreduce (byte-wise SUM).
     ///
-    /// Expressed as allgather + local combine after the wait: the request's
-    /// result holds every rank's value in rank order.
-    pub fn iallreduce(&self, value: u64) -> OsURequest<'static> {
-        OsURequest::new(
-            coll::collect_nb::<u64>(&[value])
-                .unwrap_or_else(|error| panic!("shmem iallreduce failed: {error}")),
-        )
+    /// Expressed as allgather; the request's result holds every rank's
+    /// bytes in rank order, so the caller runs the same local
+    /// [`sum_blocks`] combine the blocking bins use — inside the timed
+    /// wait, not after it.
+    pub fn iallreduce(&self, send: &[u8]) -> OsURequest<'static> {
+        self.iallgather(send)
     }
 
     /// Post a non-blocking rooted reduce (byte-wise SUM at `root`).
@@ -281,7 +280,10 @@ impl OsUContext {
 
 /// Byte-wise SUM of `ranks` equal blocks of `block_len` bytes, wrapping like
 /// an unsigned char reduction.
-fn sum_blocks(gathered: &[u8], block_len: usize, ranks: usize) -> Vec<u8> {
+///
+/// Public so the non-blocking reduction bins can run the same combine inside
+/// their timed wait that the blocking bins run inline.
+pub fn sum_blocks(gathered: &[u8], block_len: usize, ranks: usize) -> Vec<u8> {
     debug_assert_eq!(gathered.len(), block_len * ranks);
     let mut out = vec![0u8; block_len];
     for (i, slot) in out.iter_mut().enumerate() {

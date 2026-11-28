@@ -4,10 +4,11 @@
 //!
 //! The RMA target is a symmetric-heap window (`shmem_malloc`-style): every
 //! PE allocates the same-sized window, so a byte offset from the heap base
-//! addresses the partner's copy directly. `rma::putmem` is a blocking put —
-//! it drives the transfer to completion internally (OpenSHMEM's progress
-//! guarantee), matching the "post + wait" latency the C reference measures
-//! with `MPI_Put` + `MPI_Win_flush`.
+//! addresses the partner's copy directly. `rma::putmem` only drives the put
+//! request to *local* completion; `rma::quiet_pe` is OpenSHMEM's remote
+//! flush (the analogue of `MPI_Win_flush`), so each timed iteration is
+//! putmem + quiet_pe — the latency the C reference measures with `MPI_Put`
+//! + `MPI_Win_flush`.
 //!
 //! Requires exactly 2 processes.
 //!
@@ -62,6 +63,10 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
             }
         }
 
+        // Hold the passive target PE here until the origin's warmup for
+        // this size is done — it must not race ahead through the sizes.
+        ctx.barrier();
+
         // Timed iterations
         for _ in 0..iterations {
             let start = Wtime::new();
@@ -71,6 +76,11 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
             let elapsed = start.elapsed_us();
             result.add(elapsed);
         }
+
+        // Keep the target PE in the job until the origin's timed window
+        // for this size completes; neither rank may drop the symmetric
+        // window or finalize while the other is still timing.
+        ctx.barrier();
 
         if rank == 0 {
             let stdout = io::stdout();
@@ -87,9 +97,15 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     }
 }
 
-/// Blocking put of `buf` into the partner's window at offset `target`.
+/// Put `buf` into the partner's window at offset `target`, then remotely
+/// complete it.
+///
+/// `putmem` returns when the put request is locally complete; `quiet_pe`
+/// is the remote flush, so the timed window covers the full put RTT
+/// (the `MPI_Put` + `MPI_Win_flush` the C reference times).
 fn do_put(partner: usize, target: usize, buf: &[u8]) {
     rma::putmem(partner, buf, target).expect("shmem putmem");
+    rma::quiet_pe(partner).expect("shmem quiet_pe");
 }
 
 fn main() {

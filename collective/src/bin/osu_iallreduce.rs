@@ -14,7 +14,7 @@
 //! ```
 use osu_common::cli::CliArgs;
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::{OsUContext, OsURequest};
+use osu_common::runtime::{OsUContext, OsURequest, sum_blocks};
 use osu_common::timing::Wtime;
 use std::io;
 use std::process;
@@ -36,6 +36,9 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     // Barrier so all processes are ready
     ctx.barrier();
 
+    // 8-byte contribution per rank, same payload as the blocking bins
+    let sendbuf = vec![(rank + 1) as u8; 8];
+
     let mut timer: f64 = 0.0;
     let mut tcomp_total: f64 = 0.0;
     let mut wait_total: f64 = 0.0;
@@ -46,7 +49,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
         // Init time: start the non-blocking operation
         let init_start = Wtime::new();
-        let mut request: OsURequest = ctx.iallreduce(rank as u64);
+        let mut request: OsURequest = ctx.iallreduce(&sendbuf);
         let init_time = init_start.elapsed_us();
 
         // CPU/compute time: do dummy work while collective is in flight
@@ -54,9 +57,13 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // No real dummy compute — just measure the overlap
         let comp_time = comp_start.elapsed_us();
 
-        // Wait time: wait for the non-blocking operation to complete
+        // Wait time: wait for the non-blocking operation to complete,
+        // then run the local byte-wise SUM combine — the same expression
+        // the blocking allreduce bins use — inside the timed wait.
         let wait_start = Wtime::new();
         request.wait();
+        let gathered = request.result::<u8>();
+        let _reduced = sum_blocks(&gathered, sendbuf.len(), size);
         let wait_time = wait_start.elapsed_us();
 
         let elapsed_us = t_start.elapsed_us();
@@ -88,7 +95,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let stdout = io::stdout();
         let mut out = stdout.lock();
         output::print_nbc_header(&mut out);
-        output::print_nbc_row(&mut out, 0, overlap, cpu_avg, comm_avg, wait_avg, init_avg);
+        output::print_nbc_row(&mut out, 8, overlap, cpu_avg, comm_avg, wait_avg, init_avg);
         output::print_newline(&mut out);
     }
 }

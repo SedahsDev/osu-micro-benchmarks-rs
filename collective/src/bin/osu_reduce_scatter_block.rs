@@ -13,7 +13,7 @@
 //! # Usage
 //!
 //! ```bash
-//! prterun -np 2 ./target/release/osu_osu_reduce_scatter_block
+//! prterun -np 2 ./target/release/osu_reduce_scatter_block
 //! ```
 use osu_common::cli::{CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};

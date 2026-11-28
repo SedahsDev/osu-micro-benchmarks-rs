@@ -54,6 +54,10 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
             }
         }
 
+        // Hold the passive target PE here until the origin's warmup for
+        // this size is done — it must not race ahead through the sizes.
+        ctx.barrier();
+
         // Timed iterations
         let mut total_us: f64 = 0.0;
         for _ in 0..iterations {
@@ -63,6 +67,11 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
             }
             total_us += start.elapsed_us();
         }
+
+        // Collective sync before the bandwidth is reported: the target PE
+        // stays in the job until the origin's timed window completes (and,
+        // for bibw, both directions are known complete before the *2).
+        ctx.barrier();
 
         if rank == 0 {
             let total_bytes = msg_size as f64 * window_size as f64 * iterations as f64;
