@@ -50,6 +50,10 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     let ep = ctx.endpoint(partner);
     let worker = ctx.worker();
 
+    // Unpack the peers' remote keys once (a live RemoteKey borrows its
+    // endpoint; hold `keys` for as long as RMA/AMO operations are issued).
+    let keys = ctx.unpack_remote_keys();
+
     let amo_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
     let flush_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
 
@@ -68,8 +72,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         }
 
         let remote_addr = ctx.remote_mem_addr(partner);
-        let rkey = ctx
-            .remote_rkey(partner)
+        let rkey = keys
+            .rkey(partner)
             .expect("RMA context required for one-sided benchmark");
 
         let mut result = TimingResult::new();
@@ -78,7 +82,15 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         for _ in 0..skip {
             if rank == 0 {
                 flush_blocking(worker, &flush_param);
-                do_cas(ep, &send_buf, &compare_buf, remote_addr, rkey, &amo_param);
+                do_cas(
+                    ep,
+                    worker,
+                    &send_buf,
+                    &compare_buf,
+                    remote_addr,
+                    rkey,
+                    &amo_param,
+                );
                 flush_blocking(worker, &flush_param);
             } else {
                 flush_blocking(worker, &flush_param);
@@ -91,7 +103,15 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             let start = Wtime::new();
             if rank == 0 {
                 flush_blocking(worker, &flush_param);
-                do_cas(ep, &send_buf, &compare_buf, remote_addr, rkey, &amo_param);
+                do_cas(
+                    ep,
+                    worker,
+                    &send_buf,
+                    &compare_buf,
+                    remote_addr,
+                    rkey,
+                    &amo_param,
+                );
                 flush_blocking(worker, &flush_param);
             } else {
                 flush_blocking(worker, &flush_param);
@@ -123,6 +143,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 /// where CAS is called once per datatype element).
 fn do_cas(
     ep: &ucx_sys::ep::Ep,
+    worker: &ucx_sys::worker::Worker,
     replacement: &[u8],
     expected: &[u8],
     remote_addr: u64,
@@ -140,8 +161,16 @@ fn do_cas(
         exp_bytes[..expected.len()].copy_from_slice(expected);
         let rep_val = u64::from_le_bytes(rep_bytes);
         let exp_val = u64::from_le_bytes(exp_bytes);
-        ep.amo_cswap64(exp_val, rep_val, remote_addr, rkey, param)
-            .expect("amo_cswap64");
+        osu_common::runtime::amo_cswap64_blocking(
+            ep,
+            worker,
+            exp_val,
+            rep_val,
+            remote_addr,
+            rkey,
+            param,
+        )
+        .expect("amo_cswap64");
     } else {
         // For larger messages, do CAS per 8-byte chunk
         let rep_chunks = replacement.chunks_exact(8);
@@ -152,8 +181,16 @@ fn do_cas(
         for (rep_chunk, exp_chunk) in rep_chunks.zip(exp_chunks) {
             let rep_val = u64::from_le_bytes(rep_chunk.try_into().unwrap());
             let exp_val = u64::from_le_bytes(exp_chunk.try_into().unwrap());
-            ep.amo_cswap64(exp_val, rep_val, remote_addr, rkey, param)
-                .expect("amo_cswap64");
+            osu_common::runtime::amo_cswap64_blocking(
+                ep,
+                worker,
+                exp_val,
+                rep_val,
+                remote_addr,
+                rkey,
+                param,
+            )
+            .expect("amo_cswap64");
         }
 
         // Handle remainder
@@ -164,24 +201,23 @@ fn do_cas(
             exp_padded[..exp_rem.len()].copy_from_slice(exp_rem);
             let rep_val = u64::from_le_bytes(rep_padded);
             let exp_val = u64::from_le_bytes(exp_padded);
-            ep.amo_cswap64(exp_val, rep_val, remote_addr, rkey, param)
-                .expect("amo_cswap64");
+            osu_common::runtime::amo_cswap64_blocking(
+                ep,
+                worker,
+                exp_val,
+                rep_val,
+                remote_addr,
+                rkey,
+                param,
+            )
+            .expect("amo_cswap64");
         }
     }
 }
 
 /// Flush the worker until all outstanding operations complete.
 fn flush_blocking(worker: &ucx_sys::worker::Worker, param: &ucx_sys::RequestParam) {
-    let req = worker.flush(param).expect("flush");
-    if let Some(r) = req {
-        while !r.check_finished().unwrap_or(false) {
-            loop {
-                if !worker.progress() {
-                    break;
-                }
-            }
-        }
-    }
+    osu_common::runtime::flush_blocking(worker, param);
 }
 
 fn main() {

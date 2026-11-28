@@ -89,17 +89,23 @@ fn allreduce_blocking(ctx: &OsUContext, sendbuf: &mut [u8], recvbuf: &mut [u8], 
         return;
     }
     if let Some(team) = ctx.ucc_team() {
-        // Use UCC allreduce with CHAR datatype
-        let req = match team.allreduce(sendbuf, DataType::Uchar, ReductionOp::Sum) {
-            Ok(req) => req,
-            Err(_) => {
-                // UCC failed, fall back to UCX
-                allreduce_ucx_fallback(ctx, sendbuf, recvbuf, msg_size);
-                return;
+        // Use UCC allreduce with CHAR datatype. The request borrows both the
+        // team and `sendbuf` until it is finalized, so confine the
+        // collective — and its mutable borrow of `sendbuf` — to an inner
+        // scope before reading the in-place result back out.
+        let mut ucc_done = false;
+        {
+            if let Ok(req) = team.allreduce(sendbuf, DataType::Uchar, ReductionOp::Sum) {
+                while !req.test().unwrap_or(false) {
+                    ctx.progress();
+                }
+                ucc_done = true;
             }
-        };
-        while !req.test().unwrap_or(false) {
-            ctx.progress();
+        }
+        if !ucc_done {
+            // UCC failed, fall back to UCX
+            allreduce_ucx_fallback(ctx, sendbuf, recvbuf, msg_size);
+            return;
         }
         // UCC allreduce writes to the same buffer (in-place), copy to recvbuf
         recvbuf.copy_from_slice(sendbuf);
@@ -133,9 +139,14 @@ fn allreduce_ucx_fallback(ctx: &OsUContext, sendbuf: &[u8], recvbuf: &mut [u8], 
     // Send our data to all peers
     for peer in 0..size {
         if peer != rank {
-            ctx.endpoint(peer)
-                .tag_send(sendbuf, ALLREDUCE_TAG, &tag_param)
-                .expect("allreduce send");
+            osu_common::runtime::send_blocking(
+                ctx.endpoint(peer),
+                ctx.worker(),
+                sendbuf.to_vec(),
+                ALLREDUCE_TAG,
+                &tag_param,
+            )
+            .expect("allreduce send");
         }
     }
 
@@ -143,14 +154,15 @@ fn allreduce_ucx_fallback(ctx: &OsUContext, sendbuf: &[u8], recvbuf: &mut [u8], 
     let mut recv_buf = vec![0u8; msg_size];
     for peer in 0..size {
         if peer != rank {
-            let req = ctx
-                .worker()
-                .tag_recv(&mut recv_buf, ALLREDUCE_TAG, TAG_MASK, &tag_param)
-                .expect("allreduce recv")
-                .expect("allreduce recv request");
-            while !req.check_finished().unwrap_or(false) {
-                ctx.progress();
-            }
+            let (data, _info) = osu_common::runtime::recv_blocking(
+                ctx.worker(),
+                recv_buf,
+                ALLREDUCE_TAG,
+                TAG_MASK,
+                &tag_param,
+            )
+            .expect("allreduce recv");
+            recv_buf = data;
             let peer_offset = peer * msg_size;
             gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&recv_buf);
         }

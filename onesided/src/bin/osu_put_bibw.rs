@@ -47,6 +47,10 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     let ep = ctx.endpoint(partner);
     let worker = ctx.worker();
 
+    // Unpack the peers' remote keys once (a live RemoteKey borrows its
+    // endpoint; hold `keys` for as long as RMA/AMO operations are issued).
+    let keys = ctx.unpack_remote_keys();
+
     let rma_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
     let flush_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
 
@@ -56,12 +60,16 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let iterations = args.get_iterations(msg_size);
         let skip = args.get_skip(msg_size);
 
-        // Allocate send buffer large enough for window_size * msg_size
-        let send_buf = vec![0u8; msg_size * window_size];
+        // One buffer per window slot: a posted RMA request owns its buffer
+        // until it completes, so `window_size` puts in flight need
+        // `window_size` live buffers.
+        let mut send_slots: Vec<Option<Vec<u8>>> = (0..window_size)
+            .map(|_| Some(vec![0u8; msg_size]))
+            .collect();
 
         let remote_addr = ctx.remote_mem_addr(partner);
-        let rkey = ctx
-            .remote_rkey(partner)
+        let rkey = keys
+            .rkey(partner)
             .expect("RMA context required for one-sided benchmark");
 
         // Skip warmup iterations
@@ -69,7 +77,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             flush_blocking(worker, &flush_param);
             do_put_bw(
                 ep,
-                &send_buf,
+                worker,
+                &mut send_slots,
                 msg_size,
                 window_size,
                 remote_addr,
@@ -86,7 +95,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             flush_blocking(worker, &flush_param);
             do_put_bw(
                 ep,
-                &send_buf,
+                worker,
+                &mut send_slots,
                 msg_size,
                 window_size,
                 remote_addr,
@@ -111,37 +121,41 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     }
 }
 
-/// Perform window_size Put operations from send_buf.
+/// Perform window_size Put operations, one per slot buffer.
+///
+/// The whole window is posted first (each request owns its slot's buffer
+/// until completion) so the puts overlap, then drained.
+#[allow(clippy::too_many_arguments)]
 fn do_put_bw(
     ep: &ucx_sys::ep::Ep,
-    send_buf: &[u8],
+    worker: &ucx_sys::worker::Worker,
+    send_slots: &mut [Option<Vec<u8>>],
     msg_size: usize,
     window_size: usize,
     remote_addr: u64,
     rkey: &ucx_sys::rma::RemoteKey,
     param: &ucx_sys::RequestParam,
 ) {
-    for j in 0..window_size {
-        let offset = j * msg_size;
-        let remote_offset = (remote_addr as i64 + offset as i64) as u64;
-        let slice = &send_buf[offset..offset + msg_size];
-        ep.rma_put(slice, remote_offset, rkey, param)
-            .expect("rma_put");
-    }
-}
-
-/// Flush the worker until all outstanding operations complete.
-fn flush_blocking(worker: &ucx_sys::worker::Worker, param: &ucx_sys::RequestParam) {
-    let req = worker.flush(param).expect("flush");
-    if let Some(r) = req {
-        while !r.check_finished().unwrap_or(false) {
-            loop {
-                if !worker.progress() {
-                    break;
-                }
-            }
+    let mut pending: Vec<(usize, ucx_sys::OwningRequest<'_, Vec<u8>>)> =
+        Vec::with_capacity(window_size);
+    for (slot, slot_buf) in send_slots.iter_mut().enumerate().take(window_size) {
+        let data = slot_buf.take().expect("populated send slot");
+        let remote_offset = (remote_addr as i64 + (slot * msg_size) as i64) as u64;
+        match ep
+            .rma_put(worker, data, remote_offset, rkey, param)
+            .expect("rma_put")
+        {
+            ucx_sys::Completion::Immediate(data) => *slot_buf = Some(data),
+            ucx_sys::Completion::Pending(req) => pending.push((slot, req)),
         }
     }
+    for (slot, req) in pending {
+        send_slots[slot] = Some(osu_common::runtime::send_wait(worker, req));
+    }
+}
+/// Flush the worker until all outstanding operations complete.
+fn flush_blocking(worker: &ucx_sys::worker::Worker, param: &ucx_sys::RequestParam) {
+    osu_common::runtime::flush_blocking(worker, param);
 }
 
 fn main() {

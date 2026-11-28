@@ -21,7 +21,7 @@
 
 use osu_common::cli::{CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::OsUContext;
+use osu_common::runtime::{OsUContext, recv_blocking, send_blocking};
 use osu_common::timing::{TimingResult, Wtime};
 use std::io;
 use std::process;
@@ -58,19 +58,29 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let iterations = args.get_iterations(msg_size);
         let skip = args.get_skip(msg_size);
 
-        let send_buf = vec![0u8; msg_size];
+        // The buffers are threaded through the iterations by ownership: the
+        // posted request owns the buffer until it completes, so each
+        // iteration hands the same allocation to the next (no per-iteration
+        // copy or reallocation).
+        let mut send_buf = vec![0u8; msg_size];
         let mut recv_buf = vec![0u8; msg_size];
         let mut result = TimingResult::new();
 
         // Skip warmup iterations
         for _ in 0..skip {
-            persistent_latency_iteration(rank, ep, worker, &tag_param, &send_buf, &mut recv_buf);
+            let (send_back, recv_back) =
+                persistent_latency_iteration(rank, ep, worker, &tag_param, send_buf, recv_buf);
+            send_buf = send_back;
+            recv_buf = recv_back;
         }
 
         // Timed iterations
         for _ in 0..iterations {
             let start = Wtime::new();
-            persistent_latency_iteration(rank, ep, worker, &tag_param, &send_buf, &mut recv_buf);
+            let (send_back, recv_back) =
+                persistent_latency_iteration(rank, ep, worker, &tag_param, send_buf, recv_buf);
+            send_buf = send_back;
+            recv_buf = recv_back;
             let elapsed = start.elapsed_us();
             result.add(elapsed);
         }
@@ -100,41 +110,21 @@ fn persistent_latency_iteration(
     ep: &ucx_sys::ep::Ep,
     worker: &ucx_sys::worker::Worker,
     tag_param: &ucx_sys::RequestParam,
-    send_buf: &[u8],
-    recv_buf: &mut [u8],
-) {
+    send_buf: Vec<u8>,
+    recv_buf: Vec<u8>,
+) -> (Vec<u8>, Vec<u8>) {
     if rank == 0 {
         // Send first, then receive
-        ep.tag_send(send_buf, TAG, tag_param).expect("tag_send");
-        progress_worker(worker);
-
-        let recv_req = worker
-            .tag_recv(recv_buf, TAG, TAG_MASK, tag_param)
-            .expect("tag_recv")
-            .expect("recv request");
-        while !recv_req.check_finished().unwrap_or(false) {
-            progress_worker(worker);
-        }
+        let send_buf = send_blocking(ep, worker, send_buf, TAG, tag_param).expect("tag_send");
+        let (recv_buf, _info) =
+            recv_blocking(worker, recv_buf, TAG, TAG_MASK, tag_param).expect("tag_recv");
+        (send_buf, recv_buf)
     } else {
         // Receive first, then send
-        let recv_req = worker
-            .tag_recv(recv_buf, TAG, TAG_MASK, tag_param)
-            .expect("tag_recv")
-            .expect("recv request");
-        while !recv_req.check_finished().unwrap_or(false) {
-            progress_worker(worker);
-        }
-
-        ep.tag_send(send_buf, TAG, tag_param).expect("tag_send");
-    }
-}
-
-/// Progress the worker until no more work is available.
-fn progress_worker(worker: &ucx_sys::worker::Worker) {
-    loop {
-        if !worker.progress() {
-            break;
-        }
+        let (recv_buf, _info) =
+            recv_blocking(worker, recv_buf, TAG, TAG_MASK, tag_param).expect("tag_recv");
+        let send_buf = send_blocking(ep, worker, send_buf, TAG, tag_param).expect("tag_send");
+        (send_buf, recv_buf)
     }
 }
 

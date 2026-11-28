@@ -49,6 +49,10 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     let ep = ctx.endpoint(partner);
     let worker = ctx.worker();
 
+    // Unpack the peers' remote keys once (a live RemoteKey borrows its
+    // endpoint; hold `keys` for as long as RMA/AMO operations are issued).
+    let keys = ctx.unpack_remote_keys();
+
     let flush_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
 
     for msg_size in message_sizes(args) {
@@ -59,8 +63,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let send_buf = vec![1u8; msg_size];
 
         let remote_addr = ctx.remote_mem_addr(partner);
-        let rkey = ctx
-            .remote_rkey(partner)
+        let rkey = keys
+            .rkey(partner)
             .expect("RMA context required for one-sided benchmark");
 
         let mut result = TimingResult::new();
@@ -127,59 +131,33 @@ fn do_fop(
         let mut padded = [0u8; 8];
         padded[..buf.len()].copy_from_slice(buf);
         let operand = u64::from_le_bytes(padded);
-        let mut reply: u64 = 0;
-        let req = ep
-            .amo_fadd64(worker, operand, remote_addr, rkey, &mut reply)
-            .expect("amo_fadd64");
-        // Wait for the fetch-and-add to complete
-        while !req.check_finished().unwrap_or(false) {
-            worker.progress();
-        }
-        let _ = reply; // old value (discarded for benchmark)
+        let _old = osu_common::runtime::amo_fadd64_blocking(ep, worker, operand, remote_addr, rkey)
+            .expect("amo_fadd64"); // old value (discarded for benchmark)
     } else {
         let chunks = buf.chunks_exact(8);
         let remainder = chunks.remainder();
 
         for chunk in chunks {
             let operand = u64::from_le_bytes(chunk.try_into().unwrap());
-            let mut reply: u64 = 0;
-            let req = ep
-                .amo_fadd64(worker, operand, remote_addr, rkey, &mut reply)
-                .expect("amo_fadd64");
-            while !req.check_finished().unwrap_or(false) {
-                worker.progress();
-            }
-            let _ = reply;
+            let _old =
+                osu_common::runtime::amo_fadd64_blocking(ep, worker, operand, remote_addr, rkey)
+                    .expect("amo_fadd64"); // old value (discarded for benchmark)
         }
 
         if !remainder.is_empty() {
             let mut padded = [0u8; 8];
             padded[..remainder.len()].copy_from_slice(remainder);
             let operand = u64::from_le_bytes(padded);
-            let mut reply: u64 = 0;
-            let req = ep
-                .amo_fadd64(worker, operand, remote_addr, rkey, &mut reply)
-                .expect("amo_fadd64");
-            while !req.check_finished().unwrap_or(false) {
-                worker.progress();
-            }
-            let _ = reply;
+            let _old =
+                osu_common::runtime::amo_fadd64_blocking(ep, worker, operand, remote_addr, rkey)
+                    .expect("amo_fadd64"); // old value (discarded for benchmark)
         }
     }
 }
 
 /// Flush the worker until all outstanding operations complete.
 fn flush_blocking(worker: &ucx_sys::worker::Worker, param: &ucx_sys::RequestParam) {
-    let req = worker.flush(param).expect("flush");
-    if let Some(r) = req {
-        while !r.check_finished().unwrap_or(false) {
-            loop {
-                if !worker.progress() {
-                    break;
-                }
-            }
-        }
-    }
+    osu_common::runtime::flush_blocking(worker, param);
 }
 
 fn main() {

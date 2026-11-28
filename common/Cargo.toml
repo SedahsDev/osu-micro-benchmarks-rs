@@ -10,6 +10,9 @@ default = []
 # Off by default so the workspace builds on hosts with no CUDA toolkit; enable on accelerator
 # hosts with `--features cuda-runtime` (see docs/GPU_COMMUNICATION.md).
 cuda-runtime = []
+# Compatibility feature; the dependency remains non-optional so all references
+# are available consistently across the workspace.
+openshmem = []
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -18,8 +21,3 @@ pmix = { workspace = true }
 ucx-sys = { workspace = true }
 ucc = { workspace = true }
 openshmem = { workspace = true }
-
-[features]
-# Compatibility feature; the dependency remains non-optional so all references
-# are available consistently across the workspace.
-openshmem = []

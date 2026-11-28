@@ -54,8 +54,16 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let iterations = args.get_iterations(msg_size);
         let skip = args.get_skip(msg_size);
 
-        let send_buf = vec![0u8; msg_size];
-        let mut recv_buf = vec![0u8; msg_size];
+        // One buffer per window slot in each direction: a posted request
+        // owns its buffer until it completes (the ucx-rs ownership model),
+        // so `window_size` messages in flight per direction need
+        // `window_size` live buffers.
+        let mut send_slots: Vec<Option<Vec<u8>>> = (0..window_size)
+            .map(|_| Some(vec![0u8; msg_size]))
+            .collect();
+        let mut recv_slots: Vec<Option<Vec<u8>>> = (0..window_size)
+            .map(|_| Some(vec![0u8; msg_size]))
+            .collect();
 
         // Barrier before timing
         ctx.barrier();
@@ -67,8 +75,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
                 ep,
                 worker,
                 &tag_param,
-                &send_buf,
-                &mut recv_buf,
+                &mut send_slots,
+                &mut recv_slots,
                 window_size,
             );
         }
@@ -81,8 +89,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
                 ep,
                 worker,
                 &tag_param,
-                &send_buf,
-                &mut recv_buf,
+                &mut send_slots,
+                &mut recv_slots,
                 window_size,
             );
         }
@@ -113,55 +121,50 @@ fn do_bibw_iteration(
     ep: &ucx_sys::ep::Ep,
     worker: &ucx_sys::worker::Worker,
     tag_param: &ucx_sys::RequestParam,
-    send_buf: &[u8],
-    recv_buf: &mut [u8],
+    send_slots: &mut [Option<Vec<u8>>],
+    recv_slots: &mut [Option<Vec<u8>>],
     window_size: usize,
 ) {
     let recv_tag = if rank == 0 { TAG_1_TO_0 } else { TAG_0_TO_1 };
     let send_tag = if rank == 0 { TAG_0_TO_1 } else { TAG_1_TO_0 };
 
-    // Post window of receives
-    let mut recv_reqs: Vec<ucx_sys::Request> = Vec::with_capacity(window_size);
-    for _ in 0..window_size {
-        let req = worker
-            .tag_recv(recv_buf, recv_tag, u64::MAX, tag_param)
+    // Post window of receives (each request owns its slot's buffer)
+    let mut recv_reqs: Vec<(usize, ucx_sys::TagRecvRequest<'_, Vec<u8>>)> =
+        Vec::with_capacity(window_size);
+    for (slot, slot_buf) in recv_slots.iter_mut().enumerate().take(window_size) {
+        let data = slot_buf.take().expect("populated recv slot");
+        match worker
+            .tag_recv(data, recv_tag, u64::MAX, tag_param)
             .expect("tag_recv")
-            .expect("recv request");
-        recv_reqs.push(req);
+        {
+            ucx_sys::Completion::Immediate((data, _info)) => *slot_buf = Some(data),
+            ucx_sys::Completion::Pending(req) => recv_reqs.push((slot, req)),
+        }
     }
 
-    // Post window of sends
-    let mut send_reqs: Vec<ucx_sys::Request> = Vec::with_capacity(window_size);
-    for _ in 0..window_size {
-        if let Some(r) = ep
-            .tag_send(send_buf, send_tag, tag_param)
+    // Post window of sends (each request owns its slot's buffer)
+    let mut send_reqs: Vec<(usize, ucx_sys::OwningRequest<'_, Vec<u8>>)> =
+        Vec::with_capacity(window_size);
+    for (slot, slot_buf) in send_slots.iter_mut().enumerate().take(window_size) {
+        let data = slot_buf.take().expect("populated send slot");
+        match ep
+            .tag_send(worker, data, send_tag, tag_param)
             .expect("tag_send")
         {
-            send_reqs.push(r);
+            ucx_sys::Completion::Immediate(data) => *slot_buf = Some(data),
+            ucx_sys::Completion::Pending(req) => send_reqs.push((slot, req)),
         }
     }
 
     // Wait for all sends
-    for req in &send_reqs {
-        while !req.check_finished().unwrap_or(false) {
-            progress_worker(worker);
-        }
+    for (slot, req) in send_reqs {
+        send_slots[slot] = Some(osu_common::runtime::send_wait(worker, req));
     }
 
     // Wait for all receives
-    for req in &recv_reqs {
-        while !req.check_finished().unwrap_or(false) {
-            progress_worker(worker);
-        }
-    }
-}
-
-/// Progress the worker until no more work is available.
-fn progress_worker(worker: &ucx_sys::worker::Worker) {
-    loop {
-        if !worker.progress() {
-            break;
-        }
+    for (slot, req) in recv_reqs {
+        let (data, _info) = osu_common::runtime::recv_wait(worker, req);
+        recv_slots[slot] = Some(data);
     }
 }
 

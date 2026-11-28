@@ -203,7 +203,7 @@ impl DeviceBuffer {
     }
 
     /// The UCX memory type for this buffer, for `RequestParamBuilder::memory_type`.
-    pub fn ucx_memory_type(&self) -> ucx_sys::ucs_memory_type_t {
+    pub fn ucx_memory_type(&self) -> ucx_sys::MemoryType {
         self.kind.ucx_memory_type()
     }
 
@@ -285,18 +285,12 @@ mod tests {
 
     #[test]
     fn mem_kind_maps_to_ucx_memory_type() {
-        assert_eq!(
-            MemKind::Device.ucx_memory_type(),
-            ucx_sys::ucs_memory_type_t::UCS_MEMORY_TYPE_CUDA
-        );
+        assert_eq!(MemKind::Device.ucx_memory_type(), ucx_sys::MemoryType::Cuda);
         assert_eq!(
             MemKind::Managed.ucx_memory_type(),
-            ucx_sys::ucs_memory_type_t::UCS_MEMORY_TYPE_CUDA_MANAGED
+            ucx_sys::MemoryType::CudaManaged
         );
-        assert_eq!(
-            MemKind::Host.ucx_memory_type(),
-            ucx_sys::ucs_memory_type_t::UCS_MEMORY_TYPE_HOST
-        );
+        assert_eq!(MemKind::Host.ucx_memory_type(), ucx_sys::MemoryType::Host);
     }
 
     #[test]
@@ -346,10 +340,7 @@ mod tests {
             managed.copy_from_slice(&payload).expect("h2d copy");
             managed.synchronize().expect("sync");
             assert_eq!(managed.to_vec().expect("d2h copy"), payload);
-            assert_eq!(
-                managed.ucx_memory_type(),
-                ucx_sys::ucs_memory_type_t::UCS_MEMORY_TYPE_CUDA_MANAGED
-            );
+            assert_eq!(managed.ucx_memory_type(), ucx_sys::MemoryType::CudaManaged);
         }
     }
 }

@@ -20,7 +20,7 @@ use osu_common::cli::{CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
 use osu_common::runtime::OsUContext;
 use osu_common::timing::Wtime;
-use osu_congestion::fan_util::{ACK_TAG, DATA_TAG, TAG_MASK, fan_init, progress_worker};
+use osu_congestion::fan_util::{ACK_TAG, DATA_TAG, TAG_MASK, fan_init};
 use std::io;
 use std::process;
 
@@ -51,10 +51,15 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let iterations = args.get_iterations(msg_size);
         let skip = args.get_skip(msg_size);
 
-        let send_buf = vec![0u8; msg_size];
-        let mut recv_buf = vec![0u8; msg_size];
-        let ack_send = [0u8; 1];
-        let mut ack_recv = [0u8; 1];
+        // One buffer per window slot: a posted request owns its buffer until
+        // it completes, so `window_size` messages in flight need
+        // `window_size` live buffers.
+        let mut send_slots: Vec<Option<Vec<u8>>> = (0..window_size)
+            .map(|_| Some(vec![0u8; msg_size]))
+            .collect();
+        let mut recv_slots: Vec<Option<Vec<u8>>> = (0..window_size)
+            .map(|_| Some(vec![0u8; msg_size]))
+            .collect();
 
         ctx.barrier();
 
@@ -64,10 +69,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
                 run_fan_out_send(
                     ctx,
                     worker,
-                    &send_buf,
-                    &mut recv_buf,
-                    &ack_send,
-                    &mut ack_recv,
+                    &mut send_slots,
                     ranks_queue,
                     window_size,
                     &tag_param,
@@ -76,10 +78,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
                 run_fan_out_recv(
                     ctx,
                     worker,
-                    &send_buf,
-                    &mut recv_buf,
-                    &ack_send,
-                    &mut ack_recv,
+                    &mut recv_slots,
                     ranks_queue,
                     window_size,
                     &tag_param,
@@ -96,10 +95,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
                 run_fan_out_send(
                     ctx,
                     worker,
-                    &send_buf,
-                    &mut recv_buf,
-                    &ack_send,
-                    &mut ack_recv,
+                    &mut send_slots,
                     ranks_queue,
                     window_size,
                     &tag_param,
@@ -108,10 +104,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
                 run_fan_out_recv(
                     ctx,
                     worker,
-                    &send_buf,
-                    &mut recv_buf,
-                    &ack_send,
-                    &mut ack_recv,
+                    &mut recv_slots,
                     ranks_queue,
                     window_size,
                     &tag_param,
@@ -151,10 +144,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn run_fan_out_send(
     ctx: &OsUContext,
     worker: &ucx_sys::worker::Worker,
-    send_buf: &[u8],
-    _recv_buf: &mut [u8],
-    _ack_send: &[u8],
-    ack_recv: &mut [u8],
+    slots: &mut [Option<Vec<u8>>],
     ranks_queue: &[usize],
     window_size: usize,
     tag_param: &ucx_sys::RequestParam,
@@ -162,30 +152,27 @@ fn run_fan_out_send(
     for &child_rank in ranks_queue {
         let ep = ctx.endpoint(child_rank);
 
-        // Send window_size messages to child
-        let mut send_reqs: Vec<ucx_sys::Request> = Vec::with_capacity(window_size);
-        for _ in 0..window_size {
-            let req = ep
-                .tag_send(send_buf, DATA_TAG, tag_param)
-                .expect("tag_send");
-            if let Some(r) = req {
-                send_reqs.push(r);
+        // Send window_size messages to child (each request owns its slot's
+        // buffer until completion)
+        let mut send_reqs: Vec<(usize, ucx_sys::OwningRequest<'_, Vec<u8>>)> =
+            Vec::with_capacity(window_size);
+        for (slot, slot_buf) in slots.iter_mut().enumerate().take(window_size) {
+            let data = slot_buf.take().expect("populated slot");
+            match ep
+                .tag_send(worker, data, DATA_TAG, tag_param)
+                .expect("tag_send")
+            {
+                ucx_sys::Completion::Immediate(data) => *slot_buf = Some(data),
+                ucx_sys::Completion::Pending(req) => send_reqs.push((slot, req)),
             }
         }
-        for req in &send_reqs {
-            while !req.check_finished().unwrap_or(false) {
-                progress_worker(worker);
-            }
+        for (slot, req) in send_reqs {
+            slots[slot] = Some(osu_common::runtime::send_wait(worker, req));
         }
 
         // Receive ACK from child
-        let ack_req = worker
-            .tag_recv(ack_recv, ACK_TAG, TAG_MASK, tag_param)
-            .expect("ack_recv")
-            .expect("ack request");
-        while !ack_req.check_finished().unwrap_or(false) {
-            progress_worker(worker);
-        }
+        osu_common::runtime::recv_blocking(worker, vec![0u8; 1], ACK_TAG, TAG_MASK, tag_param)
+            .expect("ack_recv");
     }
 }
 
@@ -194,35 +181,41 @@ fn run_fan_out_send(
 fn run_fan_out_recv(
     ctx: &OsUContext,
     worker: &ucx_sys::worker::Worker,
-    _send_buf: &[u8],
-    recv_buf: &mut [u8],
-    ack_send: &[u8],
-    _ack_recv: &mut [u8],
+    slots: &mut [Option<Vec<u8>>],
     ranks_queue: &[usize],
     window_size: usize,
     tag_param: &ucx_sys::RequestParam,
 ) {
     let parent_rank = ranks_queue[0];
 
-    // Receive window_size messages from parent
-    let mut recv_reqs: Vec<ucx_sys::Request> = Vec::with_capacity(window_size);
-    for _ in 0..window_size {
-        let req = worker
-            .tag_recv(recv_buf, DATA_TAG, TAG_MASK, tag_param)
+    // Receive window_size messages from parent (each request owns its
+    // slot's buffer until completion)
+    let mut recv_reqs: Vec<(usize, ucx_sys::TagRecvRequest<'_, Vec<u8>>)> =
+        Vec::with_capacity(window_size);
+    for (slot, slot_buf) in slots.iter_mut().enumerate().take(window_size) {
+        let data = slot_buf.take().expect("populated slot");
+        match worker
+            .tag_recv(data, DATA_TAG, TAG_MASK, tag_param)
             .expect("tag_recv")
-            .expect("recv request");
-        recv_reqs.push(req);
-    }
-    for req in &recv_reqs {
-        while !req.check_finished().unwrap_or(false) {
-            progress_worker(worker);
+        {
+            ucx_sys::Completion::Immediate((data, _info)) => *slot_buf = Some(data),
+            ucx_sys::Completion::Pending(req) => recv_reqs.push((slot, req)),
         }
+    }
+    for (slot, req) in recv_reqs {
+        let (data, _info) = osu_common::runtime::recv_wait(worker, req);
+        slots[slot] = Some(data);
     }
 
     // Send ACK to parent
-    ctx.endpoint(parent_rank)
-        .tag_send(ack_send, ACK_TAG, tag_param)
-        .expect("ack_send");
+    osu_common::runtime::send_blocking(
+        ctx.endpoint(parent_rank),
+        worker,
+        vec![0u8; 1],
+        ACK_TAG,
+        tag_param,
+    )
+    .expect("ack_send");
 }
 
 fn main() {

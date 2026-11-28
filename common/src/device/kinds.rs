@@ -45,11 +45,11 @@ impl MemKind {
     /// Declaring the type matters even for correctness of transport selection: without it UCX
     /// probes the buffer, and on a build without CUDA support it will classify a device pointer
     /// as host memory and quietly take a path that cannot work.
-    pub fn ucx_memory_type(self) -> ucx_sys::ucs_memory_type_t {
+    pub fn ucx_memory_type(self) -> ucx_sys::MemoryType {
         match self {
-            MemKind::Host => ucx_sys::ucs_memory_type_t::UCS_MEMORY_TYPE_HOST,
-            MemKind::Device => ucx_sys::ucs_memory_type_t::UCS_MEMORY_TYPE_CUDA,
-            MemKind::Managed => ucx_sys::ucs_memory_type_t::UCS_MEMORY_TYPE_CUDA_MANAGED,
+            MemKind::Host => ucx_sys::MemoryType::Host,
+            MemKind::Device => ucx_sys::MemoryType::Cuda,
+            MemKind::Managed => ucx_sys::MemoryType::CudaManaged,
         }
     }
 

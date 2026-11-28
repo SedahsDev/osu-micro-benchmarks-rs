@@ -39,6 +39,28 @@ use crate::runtime::constants::*;
 use crate::runtime::helpers::flush_ep_blocking;
 use crate::runtime::ucc_oob::init_ucc;
 
+/// Remote keys for the peers' registered RMA memory, unpacked on the peers'
+/// endpoints.
+///
+/// A live [`RemoteKey`] borrows the endpoint it was unpacked on (UCX requires
+/// a remote key to be destroyed before its endpoint; the borrow makes
+/// violating that order a compile error), so the unpacked keys cannot be
+/// stored in [`OsUContext`] next to the endpoints they borrow. Instead the
+/// context keeps the packed (framed) rkey bytes exchanged via PMIx, and each
+/// one-sided benchmark unpacks them once after context creation and holds the
+/// [`RemoteKeys`] for as long as it issues RMA operations — the same pattern
+/// as gups-rs.
+pub struct RemoteKeys<'a> {
+    keys: Vec<Option<RemoteKey<'a>>>,
+}
+
+impl<'a> RemoteKeys<'a> {
+    /// The unpacked remote key for `peer`, or `None` for the self rank.
+    pub fn rkey(&self, peer: usize) -> Option<&RemoteKey<'a>> {
+        self.keys.get(peer).and_then(|slot| slot.as_ref())
+    }
+}
+
 /// Backend in use for collective operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -135,8 +157,12 @@ pub struct OsUContext {
     pub backend: Backend,
     /// How the backend was selected.
     pub backend_selection: BackendSelection,
-    /// Remote keys for RMA operations (one per peer, None for self).
-    pub remote_rkeys: Vec<Option<RemoteKey>>,
+    /// Packed (framed wire-format) remote keys for RMA operations, one per
+    /// peer (None for self). Unpacked into [`RemoteKeys`] via
+    /// [`OsUContext::unpack_remote_keys`] — a live `RemoteKey` borrows the
+    /// endpoint it was unpacked on, so it cannot be stored here next to
+    /// `endpoints`.
+    pub packed_rkeys: Vec<Option<Vec<u8>>>,
     /// Remote memory addresses for RMA target buffers (one per rank).
     pub remote_mem_addrs: Vec<u64>,
     /// Own registered memory handle (for RMA targets).
@@ -346,16 +372,17 @@ impl OsUContext {
             }
         }
 
-        // 16. Unpack remote rkeys (if RMA is enabled)
-        let mut remote_rkeys: Vec<Option<RemoteKey>> = (0..size).map(|_| None).collect();
+        // 16. Keep the peers' packed (framed) rkeys; the one-sided
+        //     benchmarks unpack them via `unpack_remote_keys` after this
+        //     context exists (a live RemoteKey borrows its endpoint, so it
+        //     cannot be stored here alongside `endpoints`).
+        let mut packed_rkeys: Vec<Option<Vec<u8>>> = (0..size).map(|_| None).collect();
         if rma_enabled {
             for peer in 0..size {
                 if peer == rank {
                     continue;
                 }
-                let rkey = RemoteKey::unpack(&endpoints[peer], &peer_rkey_data[peer])
-                    .expect("rkey unpack");
-                remote_rkeys[peer] = Some(rkey);
+                packed_rkeys[peer] = Some(peer_rkey_data[peer].clone());
             }
         }
 
@@ -427,7 +454,7 @@ impl OsUContext {
             ucc_team,
             backend,
             backend_selection,
-            remote_rkeys,
+            packed_rkeys,
             remote_mem_addrs,
             _memh: memh,
             openshmem_initialized,
@@ -483,8 +510,26 @@ impl OsUContext {
         self.remote_mem_addrs[peer]
     }
 
-    /// Get the remote key for a peer (for RMA operations).
-    pub fn remote_rkey(&self, peer: usize) -> Option<&RemoteKey> {
-        self.remote_rkeys[peer].as_ref()
+    /// Unpack the PMIx-exchanged packed remote keys on the peers' endpoints.
+    ///
+    /// Must be called after [`Self::init_with_rma`] (the endpoints must
+    /// exist and be connected) and before the first RMA operation; hold the
+    /// returned [`RemoteKeys`] for as long as RMA operations are issued. A
+    /// live `RemoteKey` borrows its endpoint, so the keys live out here,
+    /// outside the context (see [`RemoteKeys`]).
+    pub fn unpack_remote_keys(&self) -> RemoteKeys<'_> {
+        let mut keys: Vec<Option<RemoteKey<'_>>> = (0..self.size).map(|_| None).collect();
+        for peer in 0..self.size {
+            if peer == self.rank {
+                continue; // No self-endpoint — one-sided self access is direct memory
+            }
+            let Some(packed) = self.packed_rkeys[peer].as_ref() else {
+                continue; // RMA was not enabled, or the peer published no key
+            };
+            let rkey =
+                RemoteKey::unpack(self.endpoint(peer), packed).expect("rkey unpack for peer");
+            keys[peer] = Some(rkey);
+        }
+        RemoteKeys { keys }
     }
 }

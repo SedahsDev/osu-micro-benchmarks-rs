@@ -37,6 +37,10 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     let ep = ctx.endpoint(partner);
     let worker = ctx.worker();
 
+    // Unpack the peers' remote keys once (a live RemoteKey borrows its
+    // endpoint; hold `keys` for as long as RMA/AMO operations are issued).
+    let keys = ctx.unpack_remote_keys();
+
     let rma_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
     let flush_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
 
@@ -48,8 +52,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let mut recv_buf = vec![0u8; msg_size];
 
         let remote_addr = ctx.remote_mem_addr(partner);
-        let rkey = ctx
-            .remote_rkey(partner)
+        let rkey = keys
+            .rkey(partner)
             .expect("RMA context required for one-sided benchmark");
 
         let mut result = TimingResult::new();
@@ -59,8 +63,15 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             if rank == 0 {
                 // Initiator: flush -> get -> flush (fence semantics)
                 flush_blocking(worker, &flush_param);
-                ep.rma_get(&mut recv_buf, remote_addr, rkey, &rma_param)
-                    .expect("rma_get");
+                recv_buf = osu_common::runtime::rma_get_blocking(
+                    ep,
+                    worker,
+                    recv_buf,
+                    remote_addr,
+                    rkey,
+                    &rma_param,
+                )
+                .expect("rma_get");
                 flush_blocking(worker, &flush_param);
             } else {
                 // Target: flush -> flush (fence on both sides)
@@ -74,8 +85,15 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             let start = Wtime::new();
             if rank == 0 {
                 flush_blocking(worker, &flush_param);
-                ep.rma_get(&mut recv_buf, remote_addr, rkey, &rma_param)
-                    .expect("rma_get");
+                recv_buf = osu_common::runtime::rma_get_blocking(
+                    ep,
+                    worker,
+                    recv_buf,
+                    remote_addr,
+                    rkey,
+                    &rma_param,
+                )
+                .expect("rma_get");
                 flush_blocking(worker, &flush_param);
             } else {
                 flush_blocking(worker, &flush_param);
@@ -102,16 +120,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
 /// Flush the worker until all outstanding operations complete.
 fn flush_blocking(worker: &ucx_sys::worker::Worker, param: &ucx_sys::RequestParam) {
-    let req = worker.flush(param).expect("flush");
-    if let Some(r) = req {
-        while !r.check_finished().unwrap_or(false) {
-            loop {
-                if !worker.progress() {
-                    break;
-                }
-            }
-        }
-    }
+    osu_common::runtime::flush_blocking(worker, param);
 }
 
 fn main() {

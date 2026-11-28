@@ -110,9 +110,14 @@ fn allreduce_ucx_fallback(ctx: &OsUContext, sendbuf: &[u8], recvbuf: &mut [u8], 
     // Send our data to all peers
     for peer in 0..size {
         if peer != rank {
-            ctx.endpoint(peer)
-                .tag_send(sendbuf, ALLREDUCE_TAG, &tag_param)
-                .expect("allreduce latency send");
+            osu_common::runtime::send_blocking(
+                ctx.endpoint(peer),
+                ctx.worker(),
+                sendbuf.to_vec(),
+                ALLREDUCE_TAG,
+                &tag_param,
+            )
+            .expect("allreduce latency send");
         }
     }
 
@@ -120,14 +125,15 @@ fn allreduce_ucx_fallback(ctx: &OsUContext, sendbuf: &[u8], recvbuf: &mut [u8], 
     let mut recv_buf = vec![0u8; msg_size];
     for peer in 0..size {
         if peer != rank {
-            let req = ctx
-                .worker()
-                .tag_recv(&mut recv_buf, ALLREDUCE_TAG, TAG_MASK, &tag_param)
-                .expect("allreduce latency recv")
-                .expect("allreduce latency recv request");
-            while !req.check_finished().unwrap_or(false) {
-                ctx.progress();
-            }
+            let (data, _info) = osu_common::runtime::recv_blocking(
+                ctx.worker(),
+                recv_buf,
+                ALLREDUCE_TAG,
+                TAG_MASK,
+                &tag_param,
+            )
+            .expect("allreduce latency recv");
+            recv_buf = data;
             let peer_offset = peer * msg_size;
             gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&recv_buf);
         }
