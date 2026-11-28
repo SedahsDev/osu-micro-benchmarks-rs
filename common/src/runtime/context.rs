@@ -173,6 +173,10 @@ pub struct OsUContext {
     /// second OpenSHMEM bootstrap and worker in the same process.
     // Intentionally hardcoded false pending OpenSHMEM lifecycle integration
     // with the existing OsUContext; enabling it would double-initialize.
+    // Only the `openshmem`-feature-gated routing paths read it (#15), so it
+    // is dead (but retained as the documented design flag) without the
+    // feature.
+    #[cfg_attr(not(feature = "openshmem"), allow(dead_code))]
     pub(crate) openshmem_initialized: bool,
 }
 

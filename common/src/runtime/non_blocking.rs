@@ -218,6 +218,7 @@ impl OsUContext {
 
     /// Non-blocking allreduce (sum of u64 values).
     pub fn iallreduce(&self, value: u64) -> OsURequest<'_> {
+        #[cfg(feature = "openshmem")]
         if self.openshmem_initialized {
             // The OpenSHMEM request API borrows its mutable input.  Use the
             // blocking operation here rather than leaking a per-call buffer or
@@ -291,6 +292,7 @@ impl OsUContext {
 
     /// Non-blocking broadcast: root sends data to all other ranks.
     pub fn ibcast(&self, sendbuf: &[u8], recvbuf: &mut [u8], root: usize) -> OsURequest<'_> {
+        #[cfg(feature = "openshmem")]
         if self.openshmem_initialized && sendbuf.len() == recvbuf.len() && !recvbuf.is_empty() {
             recvbuf.copy_from_slice(sendbuf);
             // The OpenSHMEM non-blocking request borrows recvbuf.  Complete the

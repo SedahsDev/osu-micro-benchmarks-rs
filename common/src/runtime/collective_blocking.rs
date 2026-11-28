@@ -13,6 +13,7 @@ use crate::runtime::ucx_io::{recv_blocking, recv_wait, send_blocking};
 impl OsUContext {
     /// Try the OpenSHMEM byte-sum allreduce. Returns false when the optional
     /// runtime is unavailable so callers can retain their UCX implementation.
+    #[cfg(feature = "openshmem")]
     pub fn openshmem_allreduce(&self, sendbuf: &[u8], recvbuf: &mut [u8]) -> bool {
         if !self.openshmem_initialized || sendbuf.len() != recvbuf.len() {
             return false;
@@ -23,6 +24,7 @@ impl OsUContext {
 
     /// Simple barrier using UCX tag matching (all-to-all handshake).
     pub fn barrier(&self) {
+        #[cfg(feature = "openshmem")]
         if self.openshmem_initialized && openshmem::coll::barrier().is_ok() {
             return;
         }
@@ -227,6 +229,7 @@ impl OsUContext {
 
     /// Broadcast: root sends data to all other ranks (UCX tag-matching fallback).
     pub fn bcast(&self, sendbuf: &[u8], recvbuf: &mut [u8], root: usize) {
+        #[cfg(feature = "openshmem")]
         if self.openshmem_initialized {
             recvbuf.copy_from_slice(sendbuf);
             if openshmem::coll::broadcast(root, recvbuf).is_ok() {
@@ -331,6 +334,7 @@ impl OsUContext {
 
     /// Allgather: each rank sends its data, all ranks receive from all (UCX tag-matching fallback).
     pub fn allgather(&self, sendbuf: &[u8], recvbuf: &mut [u8], msg_size: usize) {
+        #[cfg(feature = "openshmem")]
         if self.openshmem_initialized
             && let Ok(values) = openshmem::coll::collect(sendbuf)
             && values.len() == recvbuf.len()

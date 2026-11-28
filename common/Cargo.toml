@@ -10,9 +10,10 @@ default = []
 # Off by default so the workspace builds on hosts with no CUDA toolkit; enable on accelerator
 # hosts with `--features cuda-runtime` (see docs/GPU_COMMUNICATION.md).
 cuda-runtime = []
-# Compatibility feature; the dependency remains non-optional so all references
-# are available consistently across the workspace.
-openshmem = []
+# Compile the OpenSHMEM collective routing layer (openshmem::coll) and the
+# optional dependency it needs. The routing stays inert unless the runtime
+# flag is also enabled — see OsUContext::openshmem_initialized (#11/#15).
+openshmem = ["dep:openshmem"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -20,4 +21,8 @@ libc = "0.2"
 pmix = { workspace = true }
 ucx-sys = { workspace = true }
 ucc = { workspace = true }
-openshmem = { workspace = true }
+# Optional on purpose (#15): the OpenSHMEM routing layer is dead code behind
+# the `openshmem_initialized = false` flag (#11), so the dependency — and the
+# code that calls it — is gated behind the `openshmem` feature. The default
+# build then does not require a working UCC + OpenSHMEM collectives stack.
+openshmem = { path = "../../openshmem-rs", optional = true, features = ["collectives"] }

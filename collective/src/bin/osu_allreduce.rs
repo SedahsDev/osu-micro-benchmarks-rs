@@ -85,6 +85,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
 /// Perform a blocking allreduce using UCC if available, otherwise UCX fallback.
 fn allreduce_blocking(ctx: &OsUContext, sendbuf: &mut [u8], recvbuf: &mut [u8], msg_size: usize) {
+    #[cfg(feature = "openshmem")]
     if ctx.openshmem_allreduce(sendbuf, recvbuf) {
         return;
     }
