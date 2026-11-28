@@ -104,6 +104,12 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
 /// Compare-and-swap `replacement` (where equal to `expected`) into the
 /// partner's window, one atomic per 8-byte chunk (padded remainder
 /// included).
+// `chunks_exact` with a constant size trips clippy 1.100's
+// chunks_exact_to_as_chunks; as_chunks is newer than this repo's
+// oldest supported toolchain, so scope the lint off (unknown_lints
+// first: older toolchains reject the bare scoped allow).
+#[allow(unknown_lints)]
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn do_cas(partner: usize, target: usize, replacement: &[u8], expected: &[u8]) {
     if replacement.is_empty() {
         return;

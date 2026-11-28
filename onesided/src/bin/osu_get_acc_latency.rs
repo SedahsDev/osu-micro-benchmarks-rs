@@ -102,6 +102,12 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
 /// Get-accumulate `buf` into the partner's window, one fetch-and-add per
 /// 8-byte chunk (padded remainder included); the fetched old values land
 /// in `compare_buf`, matching MPI_Get_accumulate's result buffer.
+// `chunks_exact` with a constant size trips clippy 1.100's
+// chunks_exact_to_as_chunks; as_chunks is newer than this repo's
+// oldest supported toolchain, so scope the lint off (unknown_lints
+// first: older toolchains reject the bare scoped allow).
+#[allow(unknown_lints)]
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn do_get_acc(partner: usize, target: usize, buf: &[u8], old_values: &mut [u8]) {
     if buf.is_empty() {
         return;

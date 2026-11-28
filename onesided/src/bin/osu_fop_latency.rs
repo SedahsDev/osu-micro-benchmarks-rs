@@ -97,6 +97,12 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
 /// Fetch-and-add `buf` into the partner's window, one atomic per 8-byte
 /// chunk (padded remainder included); the fetched old values are discarded,
 /// as the benchmark only measures the round trip.
+// `chunks_exact` with a constant size trips clippy 1.100's
+// chunks_exact_to_as_chunks; as_chunks is newer than this repo's
+// oldest supported toolchain, so scope the lint off (unknown_lints
+// first: older toolchains reject the bare scoped allow).
+#[allow(unknown_lints)]
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn do_fop(partner: usize, target: usize, buf: &[u8]) {
     if buf.is_empty() {
         return;

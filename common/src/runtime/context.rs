@@ -190,6 +190,13 @@ impl OsUContext {
     /// The f64 values travel as their `u64` bit patterns (allgather is
     /// typed, not float-aware), so every rank's value is available for a
     /// local min/max/sum.
+    /// `as_chunks` (clippy 1.100's suggested replacement for `chunks_exact`)
+    /// is newer than this repo's oldest supported toolchain, so the idiom
+    /// stays and the lint is scoped off here rather than at workspace level.
+    /// `unknown_lints` is allowed first: toolchains older than the lint's
+    /// introduction reject the bare scoped allow as an unknown lint.
+    #[allow(unknown_lints)]
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn reduce_f64_bits(&self, value: f64, seed: f64, combine: impl Fn(f64, f64) -> f64) -> f64 {
         let gathered = self.allgather(&value.to_bits().to_ne_bytes());
         gathered

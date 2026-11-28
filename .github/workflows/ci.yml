@@ -9,6 +9,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
   OPENPMIX_VERSION: "6.1.0"
+  # UCC 1.9.0, pinned by sha256 of the auto-generated tag archive
+  # (mirrors openshmem-rs's ci.yml). The Build and Test steps below link
+  # real binaries against openshmem -> ucc-rs, so the runner needs libucc.
+  UCC_VER: "1.9.0"
+  UCC_SHA256: 88f9d6049f80b7215cc21e2c1be04bab8bf5cc8aac39fa42d1927995b0f8fb4a
+  UCC_BUILD_REV: "1"
 
 defaults:
   run:
@@ -117,6 +123,44 @@ jobs:
 
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # The Build and Test steps link the workspace binaries, which pulls
+      # openshmem -> ucc-rs -> libucc; the runner has no UCC package, so
+      # build the pinned release from source (cached), same recipe as
+      # openshmem-rs's ci.yml.
+      - name: Cache UCC ${{ env.UCC_VER }}
+        id: ucc-cache
+        uses: actions/cache@v4
+        with:
+          path: ucc-${{ env.UCC_VER }}
+          key: ucc-${{ runner.os }}-${{ runner.arch }}-${{ env.UCC_VER }}-${{ env.UCC_SHA256 }}-rev${{ env.UCC_BUILD_REV }}
+
+      - name: Build UCC ${{ env.UCC_VER }} from source (cache miss)
+        if: steps.ucc-cache.outputs.cache-hit != 'true'
+        shell: bash -eo pipefail {0}
+        run: |
+          cd /tmp
+          wget -q "https://github.com/openucx/ucc/archive/refs/tags/v${UCC_VER}.tar.gz" -O "ucc-${UCC_VER}.tar.gz"
+          echo "${UCC_SHA256}  ucc-${UCC_VER}.tar.gz" | sha256sum -c -
+          tar -xzf "ucc-${UCC_VER}.tar.gz"
+          cd "ucc-${UCC_VER}"
+          ./autogen.sh
+          ./configure --prefix="$GITHUB_WORKSPACE/ucc-${UCC_VER}"
+          make -j"$(nproc)"
+          make install
+
+      - name: Set UCC env to the built ${{ env.UCC_VER }}
+        run: |
+          echo "UCC_PREFIX=$GITHUB_WORKSPACE/ucc-${UCC_VER}" >> "$GITHUB_ENV"
+          echo "UCC_INCLUDE_DIR=$GITHUB_WORKSPACE/ucc-${UCC_VER}/include" >> "$GITHUB_ENV"
+          echo "UCC_LIB_DIR=$GITHUB_WORKSPACE/ucc-${UCC_VER}/lib" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/ucc-${UCC_VER}/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Check the UCC version
+        shell: bash -eo pipefail {0}
+        run: |
+          "$UCC_PREFIX/bin/ucc_info" -v | tee /tmp/ucc_info.txt
+          grep -q "UCC version=${UCC_VER}" /tmp/ucc_info.txt
 
       - name: Build
         run: cargo build --workspace
