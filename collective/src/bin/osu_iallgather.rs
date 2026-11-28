@@ -1,18 +1,17 @@
 //! OSU MPI Non-blocking Allgather Latency Test (v7.5.2)
 //!
-//! Measures non-blocking collective allgather latency using UCX tag-matching
-//! allgather fallback. Reports Overlap, CPU, Communication, Wait, and Init
-//! times in microseconds.
+//! Measures non-blocking collective iallgather latency on the OpenSHMEM UCC
+//! non-blocking collectives (`openshmem::coll` `_nb` variants), reporting
+//! Overlap, CPU, Communication, Wait, and Init times in microseconds.
 //!
-//! Requires at least 2 processes. Repeatedly calls iallgather + wait and reports
-//! timing breakdown.
+//! Requires at least 2 processes. Repeatedly calls iallgather + wait and
+//! reports the timing breakdown.
 //!
 //! # Usage
 //!
 //! ```bash
 //! prterun -np 2 ./target/release/osu_iallgather
 //! ```
-
 use osu_common::cli::CliArgs;
 use osu_common::output::{self, BenchmarkType};
 use osu_common::runtime::{OsUContext, OsURequest};
@@ -37,10 +36,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     // Barrier so all processes are ready
     ctx.barrier();
 
-    // Fixed message size for now
-    let msg_size = 0;
-    let sendbuf = vec![0u8; msg_size];
-    let mut recvbuf = vec![0u8; msg_size * size];
+    let sendbuf = vec![(rank + 1) as u8; 8];
 
     let mut timer: f64 = 0.0;
     let mut tcomp_total: f64 = 0.0;
@@ -52,12 +48,12 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
         // Init time: start the non-blocking operation
         let init_start = Wtime::new();
-        let mut request: OsURequest = ctx.iallgather(&sendbuf, &mut recvbuf, msg_size);
+        let mut request: OsURequest = ctx.iallgather(&sendbuf);
         let init_time = init_start.elapsed_us();
 
         // CPU/compute time: do dummy work while collective is in flight
         let comp_start = Wtime::new();
-        // No real dummy compute for iallgather — just measure the overlap
+        // No real dummy compute — just measure the overlap
         let comp_time = comp_start.elapsed_us();
 
         // Wait time: wait for the non-blocking operation to complete
@@ -77,13 +73,13 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             ctx.barrier();
         }
     }
-
     let overlap = timer / iterations as f64;
     let cpu_avg = tcomp_total / iterations as f64;
     let wait_avg = wait_total / iterations as f64;
     let init_avg = init_total / iterations as f64;
 
-    // Communication = Overlap - Init (time spent after init, before wait completes)
+    // Communication = Overlap - Init (time spent after init, before
+    // wait completes)
     let comm_avg = overlap - init_avg;
 
     // Reduce to get min/max/avg across all ranks for the overlap column
@@ -94,9 +90,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let stdout = io::stdout();
         let mut out = stdout.lock();
         output::print_nbc_header(&mut out);
-        output::print_nbc_row(
-            &mut out, msg_size, overlap, cpu_avg, comm_avg, wait_avg, init_avg,
-        );
+        output::print_nbc_row(&mut out, 8, overlap, cpu_avg, comm_avg, wait_avg, init_avg);
         output::print_newline(&mut out);
     }
 }
@@ -104,7 +98,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init(args.ucc_backend());
+    let ctx = OsUContext::init();
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
@@ -119,5 +113,5 @@ fn main() {
 
     run_benchmark(&ctx, &args);
 
-    // ctx dropped here — finalizes UCX → PMIx in order
+    // ctx dropped here — finalizes OpenSHMEM
 }

@@ -1,478 +1,75 @@
-//! OsUContext struct and initialization logic.
+//! `OsUContext` — the OpenSHMEM process context and the OSU collective veneer.
 //!
-//! `needless_range_loop` is allowed because `for peer in 0..size` is the
-//! idiomatic MPI-style rank iteration pattern used throughout this module.
+//! The context owns exactly one OpenSHMEM lifecycle per process:
+//! [`OsUContext::init`] bootstraps PMIx, UCX, the symmetric heap, and the UCC
+//! team behind [`openshmem::init`], and `Drop` runs [`openshmem::finalize`]
+//! (collectives runtime first, then endpoints, heap, and PMIx — the
+//! fence-ordered teardown openshmem enforces).
+//!
+//! The collective methods are a thin veneer over `openshmem::coll`. Ops that
+//! take a reduction operand in openshmem (`reduce`, `reduce_rooted`,
+//! `reduce_scatter`) are not callable here: their `ucc::UccReductionOp`
+//! operand type is not re-exported by openshmem, and this workspace must not
+//! name the binding crates. Reductions are instead expressed over the
+//! nameable surface — allgather/gather plus a local combine — the same
+//! expression the previous tag fallback used (see the port notes in the PR).
 
-#![allow(clippy::needless_range_loop)]
+use openshmem::coll;
 
-use std::ffi::CString;
+use crate::runtime::request::OsURequest;
+use crate::runtime::sym;
 
-use ucx_sys::context;
-use ucx_sys::ep;
-use ucx_sys::memh;
-use ucx_sys::rma::RemoteKey;
-use ucx_sys::worker;
-use ucx_sys::worker::RemoteWorkerAddress;
-
-use pmix::{
-    GLOBAL, PmixClient, PmixValueBuilder, RANK_WILDCARD, commit, fence, get_value,
-    info_with_string_key, put_value,
-};
-
-/// Owns a live [`PmixClient`] and disconnects on drop (session Drop alone does not finalize).
-struct PmixSession(PmixClient);
-
-impl Drop for PmixSession {
-    fn drop(&mut self) {
-        let _ = self.0.disconnect(None);
-    }
-}
-
-impl std::ops::Deref for PmixSession {
-    type Target = PmixClient;
-    fn deref(&self) -> &PmixClient {
-        &self.0
-    }
-}
-
-use crate::runtime::constants::*;
-use crate::runtime::helpers::flush_ep_blocking;
-use crate::runtime::ucc_oob::init_ucc;
-
-/// Remote keys for the peers' registered RMA memory, unpacked on the peers'
-/// endpoints.
+/// Unified OSU benchmark context over OpenSHMEM.
 ///
-/// A live [`RemoteKey`] borrows the endpoint it was unpacked on (UCX requires
-/// a remote key to be destroyed before its endpoint; the borrow makes
-/// violating that order a compile error), so the unpacked keys cannot be
-/// stored in [`OsUContext`] next to the endpoints they borrow. Instead the
-/// context keeps the packed (framed) rkey bytes exchanged via PMIx, and each
-/// one-sided benchmark unpacks them once after context creation and holds the
-/// [`RemoteKeys`] for as long as it issues RMA operations — the same pattern
-/// as gups-rs.
-pub struct RemoteKeys<'a> {
-    keys: Vec<Option<RemoteKey<'a>>>,
-}
-
-impl<'a> RemoteKeys<'a> {
-    /// The unpacked remote key for `peer`, or `None` for the self rank.
-    pub fn rkey(&self, peer: usize) -> Option<&RemoteKey<'a>> {
-        self.keys.get(peer).and_then(|slot| slot.as_ref())
-    }
-}
-
-/// Backend in use for collective operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Backend {
-    /// UCC library — native collective operations.
-    Ucc,
-    /// UCX tag-matching fallback for collectives.
-    Ucx,
-}
-
-impl std::fmt::Display for Backend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Backend::Ucc => write!(f, "UCC"),
-            Backend::Ucx => write!(f, "UCX (tag-matching fallback)"),
-        }
-    }
-}
-
-/// How the backend was selected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendSelection {
-    /// User forced UCC with --ucc.
-    ForcedUcc,
-    /// User disabled UCC with --no-ucc.
-    ForcedUcx,
-    /// Auto-detected — tried UCC, succeeded.
-    AutoUcc,
-    /// Auto-detected — UCC unavailable, fell back to UCX.
-    AutoUcx,
-}
-
-impl std::fmt::Display for BackendSelection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            BackendSelection::ForcedUcc => write!(f, "forced (--ucc)"),
-            BackendSelection::ForcedUcx => write!(f, "forced (--no-ucc)"),
-            BackendSelection::AutoUcc => write!(f, "auto-detected (UCC available)"),
-            BackendSelection::AutoUcx => {
-                write!(f, "auto-detected (UCC unavailable, UCX fallback)")
-            }
-        }
-    }
-}
-
-/// Resolve the PMIx server URI from the local URI file for standalone clients.
+/// Created once at startup and dropped when the benchmark exits; `Drop`
+/// finalizes OpenSHMEM.
 ///
-/// When running under `prterun`, PMIx_Init finds the server automatically via the
-/// environment variables that prterun sets (PMIX_RANK, PMIX_SERVER_URI61, etc.).
-/// The C library reads these internally — no explicit URI needed.
+/// ## Usage
 ///
-/// Only resolve the URI file when NOT under prterun (standalone mode) and a
-/// system server daemon is running. This avoids connecting to stale daemons.
-///
-/// Lookup: URI file at `/run/user/{uid}/prte/uri`
-fn resolve_pmix_server_uri() -> Option<String> {
-    // When running under prterun, let PMIx_Init discover the server via env vars.
-    // Do NOT pass pmix.srvr.uri to PMIx_Init — that key is for PMIx_Tool_Init,
-    // and passing it to PMIx_Init causes ErrUnreach with OpenPMIX 6.1.0.
-    if std::env::var("PMIX_RANK").is_ok() {
-        return None;
-    }
-
-    // Standalone mode: try to connect to a running system server via URI file
-    // Use getuid() not getpid() — the URI lives under /run/user/{uid}/
-    let uid = unsafe { libc::getuid() };
-    let uri_path = format!("/run/user/{}/prte/uri", uid);
-    if let Ok(content) = std::fs::read_to_string(&uri_path) {
-        let uri = content.lines().next()?.trim().to_string();
-        if !uri.is_empty() {
-            return Some(uri);
-        }
-    }
-    None
-}
-
-/// Unified OSU benchmark context wrapping PMIx + UCX + UCC.
-///
-/// Created once at startup and shared across all benchmarks.
-/// Drop order (UCC team → UCX worker → UCX context → PMIx) is handled automatically.
+/// ```rust,ignore
+/// let ctx = OsUContext::init();
+/// let partner = 1 - ctx.rank();
+/// ctx.barrier();
+/// // ... openshmem rma / coll operations ...
+/// drop(ctx); // finalizes OpenSHMEM
+/// ```
 pub struct OsUContext {
-    pub rank: usize,
-    pub size: usize,
-    /// UCX endpoints — one per rank (including self).
-    pub endpoints: Vec<ep::Ep>,
-    /// UCX worker for progress / tag recv.
-    pub worker: worker::Worker,
-    /// UCX context (kept alive for worker lifetime).
-    pub _ucx_context: context::Context,
-    /// PMIx session — kept alive; drop disconnects (PMIx_Finalize).
-    _pmix_ctx: PmixSession,
-    /// UCC team for collective operations (Some when UCC init succeeded).
-    pub ucc_team: Option<ucc::team::UccTeam>,
-    /// Which backend is active for collectives.
-    pub backend: Backend,
-    /// How the backend was selected.
-    pub backend_selection: BackendSelection,
-    /// Packed (framed wire-format) remote keys for RMA operations, one per
-    /// peer (None for self). Unpacked into [`RemoteKeys`] via
-    /// [`OsUContext::unpack_remote_keys`] — a live `RemoteKey` borrows the
-    /// endpoint it was unpacked on, so it cannot be stored here next to
-    /// `endpoints`.
-    pub packed_rkeys: Vec<Option<Vec<u8>>>,
-    /// Remote memory addresses for RMA target buffers (one per rank).
-    pub remote_mem_addrs: Vec<u64>,
-    /// Own registered memory handle (for RMA targets).
-    pub _memh: Option<memh::MemHandle>,
-    /// Whether OpenSHMEM owns the collective runtime lifecycle.
-    ///
-    /// This remains false while `OsUContext` owns PMIx and UCX, preventing a
-    /// second OpenSHMEM bootstrap and worker in the same process.
-    // Intentionally hardcoded false pending OpenSHMEM lifecycle integration
-    // with the existing OsUContext; enabling it would double-initialize.
-    // Only the `openshmem`-feature-gated routing paths read it (#15), so it
-    // is dead (but retained as the documented design flag) without the
-    // feature.
-    #[cfg_attr(not(feature = "openshmem"), allow(dead_code))]
-    pub(crate) openshmem_initialized: bool,
+    rank: usize,
+    size: usize,
 }
 
 impl OsUContext {
-    /// Create a new unified context.
-    ///
-    /// `ucc_backend` controls UCC initialization:
-    /// - `Some(true)`  — force UCC, panic if it fails
-    /// - `Some(false)` — skip UCC entirely, UCX fallback only
-    /// - `None`        — auto-detect (try UCC, fall back to UCX on failure)
-    ///
-    /// `rma_target` is an optional buffer to register for RMA one-sided operations.
-    /// When provided, the buffer is registered with UCX, the rkey is exchanged via
-    /// PMIx, and remote rkeys are unpacked for all peers. This enables one-sided
-    /// benchmarks (osu_put_latency, osu_get_latency, osu_acc_latency).
-    pub fn init_with_rma(ucc_backend: Option<bool>, rma_target: Option<&mut [u8]>) -> Self {
-        // 1. Initialize PMIx — gets our rank
-        // When under prterun: connect_new(None) lets the C library discover the server
-        // via env vars (PMIX_RANK, PMIX_SERVER_URI61, etc.) that prterun sets.
-        // When standalone: resolve_pmix_server_uri() tries the system server URI file.
-        let pmix_info = resolve_pmix_server_uri()
-            .and_then(|uri| info_with_string_key("pmix.srvr.uri", &uri).ok());
-        let pmix_ctx = PmixSession(PmixClient::connect_new(pmix_info).expect("PMIx connect"));
-        let rank = pmix_ctx.require_rank() as usize;
-        let my_proc = pmix_ctx.require_proc();
-
-        // 2. Query job size
-        let wc_proc = pmix_ctx
-            .proc_with_nspace(RANK_WILDCARD)
-            .expect("wildcard_proc");
-
-        let size = get_value(&wc_proc, pmix::JOB_SIZE, None)
-            .ok()
-            .map(|v| v.uint32() as usize)
-            .or_else(|| {
-                get_value(&wc_proc, "PMIX_JOB_SIZE\0".as_bytes(), None)
-                    .ok()
-                    .map(|v| v.uint32() as usize)
-            })
-            .or_else(|| std::env::var("PMIX_SIZE").ok().and_then(|s| s.parse().ok()))
-            .unwrap_or_else(|| {
-                eprintln!("[osu] Warning: Could not determine job size, defaulting to 2");
-                2
-            });
-        eprintln!("[osu] PMIx rank={}, size={}", rank, size);
-
-        // 3. Initialize UCX context
-        // Tag for point-to-point benchmarks, RMA + ExportedMemH only for one-sided benchmarks.
-        // On machines without RDMA (no InfiniBand/RoCE), requesting Rma forces UCX to look
-        // for put/compare-and-swap transports that don't exist, causing UCS_ERR_UNREACHABLE
-        // on cross-process endpoints. Only request RMA when actually needed.
-        let mut features = context::Flags::Tag;
-        if rma_target.is_some() {
-            features |= context::Flags::Rma | context::Flags::ExportedMemH;
-        }
-        let ctx_params = context::ParamsBuilder::new()
-            .features(features)
-            .estimated_num_eps(size - 1)
-            .estimated_num_ppn(2)
-            .build();
-        // Empty name and file select the default UCX configuration.
-        let config = context::Config::read("", "").expect("UCX config read");
-        let mut ucx_context =
-            context::Context::new(&config, &ctx_params).expect("UCX context init");
-        drop(config);
-
-        // 4. Create worker
-        let wparams = worker::ParamsBuilder::new().build();
-        let worker = ucx_context
-            .worker_create(&wparams)
-            .expect("UCX worker create");
-
-        // 5. Pack own worker address
-        let packed_addr = worker.pack_address().expect("Worker address pack");
-        let own_addr_bytes = packed_addr.to_vec();
-
-        // 6. Register RMA target memory (if provided)
-        let (memh, rma_enabled) = if let Some(buf) = rma_target {
-            let mut mem_params = memh::MemMapParamsBuilder::new();
-            mem_params
-                .address(buf.as_mut_ptr() as *mut std::ffi::c_void)
-                .length(buf.len());
-            let handle = memh::MemHandle::map(&ucx_context, &mut mem_params)
-                .expect("RMA memory registration");
-            (Some(handle), true)
-        } else {
-            (None, false)
-        };
-
-        // 7. Pack rkey for RMA target memory (if registered)
-        let own_rkey_data: Option<Vec<u8>> = if let Some(ref handle) = memh {
-            let packed_rkey = memh::pack_rkey(&ucx_context, handle).expect("Rkey pack");
-            Some(packed_rkey.as_bytes().to_vec())
-        } else {
-            None
-        };
-
-        // 8. Get our memory address for RMA (if registered)
-        let own_mem_addr: u64 = if let Some(ref handle) = memh {
-            handle.query().expect("Memh query").address() as u64
-        } else {
-            0
-        };
-
-        // 9. Publish our address via PMIx_Put
-        let addr_key = CString::new(PMIX_KEY_UCX_ADDR).unwrap();
-        let mut addr_val = PmixValueBuilder::new()
-            .byte_object(&own_addr_bytes)
-            .expect("byte_object addr")
-            .build()
-            .expect("build addr");
-        put_value(GLOBAL, &addr_key, &mut addr_val).expect("PMIx_Put addr");
-
-        // 10. Publish RMA data (if applicable)
-        if let Some(ref rkey_bytes) = own_rkey_data {
-            let rkey_key = CString::new(PMIX_KEY_RKEY).unwrap();
-            let mut rkey_val = PmixValueBuilder::new()
-                .byte_object(rkey_bytes)
-                .expect("byte_object rkey")
-                .build()
-                .expect("build rkey");
-            put_value(GLOBAL, &rkey_key, &mut rkey_val).expect("PMIx_Put rkey");
-        }
-        if let Some(handle) = &memh {
-            let mem_addr = handle.query().expect("Memh query").address() as u64;
-            let mem_key = CString::new(PMIX_KEY_MEM_ADDR).unwrap();
-            let mut mem_val = PmixValueBuilder::new()
-                .uint64(mem_addr)
-                .build()
-                .expect("build mem_addr");
-            put_value(GLOBAL, &mem_key, &mut mem_val).expect("PMIx_Put mem_addr");
-        }
-
-        // 11. Commit + Fence (barrier + data exchange)
-        commit().expect("PMIx_Commit");
-        fence(&my_proc, None).expect("PMIx_Fence");
-
-        // 12. Retrieve peer addresses via PMIx_Get
-        let mut peer_addrs: Vec<Vec<u8>> = vec![Vec::new(); size];
-        peer_addrs[rank] = own_addr_bytes.clone();
-
-        // 13. Retrieve peer RMA data via PMIx_Get
-        let mut peer_rkey_data: Vec<Vec<u8>> = vec![Vec::new(); size];
-        let mut remote_mem_addrs = vec![0u64; size];
-        remote_mem_addrs[rank] = own_mem_addr;
-
-        for peer in 0..size {
-            if peer == rank {
-                continue;
-            }
-            let remote_proc = pmix_ctx
-                .proc_with_nspace(peer as u32)
-                .expect("proc_with_nspace");
-
-            // Get worker address
-            let addr_key_bytes = format!("{}{}", PMIX_KEY_UCX_ADDR, '\0');
-            let addr_val =
-                get_value(&remote_proc, addr_key_bytes.as_bytes(), None).expect("PMIx_Get addr");
-            peer_addrs[peer] = addr_val.bytes_copy();
-
-            // Get RMA data (if available)
-            if rma_enabled {
-                let rkey_key_bytes = format!("{}{}", PMIX_KEY_RKEY, '\0');
-                let rkey_val = get_value(&remote_proc, rkey_key_bytes.as_bytes(), None)
-                    .expect("PMIx_Get rkey");
-                peer_rkey_data[peer] = rkey_val.bytes_copy();
-
-                let mem_key_bytes = format!("{}{}", PMIX_KEY_MEM_ADDR, '\0');
-                let mem_val = get_value(&remote_proc, mem_key_bytes.as_bytes(), None)
-                    .expect("PMIx_Get mem_addr");
-                remote_mem_addrs[peer] = mem_val.uint64();
-            }
-        }
-
-        drop(packed_addr);
-
-        // 14. Create UCX endpoints to each peer
-        let mut endpoints = Vec::with_capacity(size);
-        for peer in 0..size {
-            if peer == rank {
-                let own_remote_addr = RemoteWorkerAddress::new(own_addr_bytes.clone());
-                let ep_params = ep::ParamsBuilder::new().address(&own_remote_addr).build();
-                let ep = worker.create_ep(ep_params).expect("Self EP create");
-                endpoints.push(ep);
-                continue;
-            }
-            let remote_addr = RemoteWorkerAddress::new(peer_addrs[peer].clone());
-            let ep_params = ep::ParamsBuilder::new().address(&remote_addr).build();
-            let ep = worker.create_ep(ep_params).expect("EP create for peer");
-            endpoints.push(ep);
-        }
-
-        // 15. Progress endpoint connections
-        loop {
-            if !worker.progress() {
-                break;
-            }
-        }
-
-        // 16. Keep the peers' packed (framed) rkeys; the one-sided
-        //     benchmarks unpack them via `unpack_remote_keys` after this
-        //     context exists (a live RemoteKey borrows its endpoint, so it
-        //     cannot be stored here alongside `endpoints`).
-        let mut packed_rkeys: Vec<Option<Vec<u8>>> = (0..size).map(|_| None).collect();
-        if rma_enabled {
-            for peer in 0..size {
-                if peer == rank {
-                    continue;
-                }
-                packed_rkeys[peer] = Some(peer_rkey_data[peer].clone());
-            }
-        }
-
-        // 17. Flush all endpoints
-        let flush_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
-        for peer in 0..size {
-            flush_ep_blocking(&worker, &endpoints[peer], &flush_param);
-        }
-
-        eprintln!("[osu] UCX ready (rank={}, size={})", rank, size);
-
-        // 18. Initialize UCC library, context, and team (conditional)
-        let ucc_team = match ucc_backend {
-            Some(true) => {
-                eprintln!("[osu] UCC backend: forced on (--ucc)");
-                match init_ucc(&worker, &endpoints, rank, size) {
-                    Some(team) => Some(team),
-                    None => panic!(
-                        "UCC initialization failed but --ucc was specified. \
-                         Try --no-ucc to use UCX fallback, or install UCC library."
-                    ),
-                }
-            }
-            Some(false) => {
-                eprintln!("[osu] UCC backend: disabled (--no-ucc), using UCX fallback only");
-                None
-            }
-            None => {
-                eprintln!("[osu] UCC backend: auto-detect (use --ucc or --no-ucc to override)");
-                init_ucc(&worker, &endpoints, rank, size)
-            }
-        };
-
-        // Determine backend and selection based on ucc_backend param and result
-        let (backend, backend_selection) = match ucc_backend {
-            Some(true) => {
-                if ucc_team.is_some() {
-                    (Backend::Ucc, BackendSelection::ForcedUcc)
-                } else {
-                    unreachable!("UCC init failed with --ucc — should have panicked")
-                }
-            }
-            Some(false) => (Backend::Ucx, BackendSelection::ForcedUcx),
-            None => {
-                if ucc_team.is_some() {
-                    (Backend::Ucc, BackendSelection::AutoUcc)
-                } else {
-                    (Backend::Ucx, BackendSelection::AutoUcx)
-                }
-            }
-        };
-
-        // Report final backend selection
-        eprintln!("[osu] Backend: {} ({})", backend, backend_selection);
-
-        // Do not call openshmem::init::init() here.  OpenSHMEM performs its own
-        // PMIx bootstrap and creates a second UCX worker, while this context
-        // already owns both resources.  Until OpenSHMEM can adopt these live
-        // handles, retain the UCX/UCC implementations and avoid double init.
-        let openshmem_initialized = false;
-
-        OsUContext {
-            rank,
-            size,
-            endpoints,
-            worker,
-            _ucx_context: ucx_context,
-            _pmix_ctx: pmix_ctx,
-            ucc_team,
-            backend,
-            backend_selection,
-            packed_rkeys,
-            remote_mem_addrs,
-            _memh: memh,
-            openshmem_initialized,
-        }
+    /// Initialize OpenSHMEM with openshmem's default symmetric heap.
+    pub fn init() -> Self {
+        Self::init_with_heap(0)
     }
 
-    /// Create a new unified context (without RMA target registration).
+    /// Initialize OpenSHMEM, first reserving room for a symmetric allocation
+    /// of at least `bytes` bytes (0 keeps openshmem's default heap size).
     ///
-    /// `ucc_backend` controls UCC initialization:
-    /// - `Some(true)`  — force UCC, panic if it fails
-    /// - `Some(false)` — skip UCC entirely, UCX fallback only
-    /// - `None`        — auto-detect (try UCC, fall back to UCX on failure)
-    pub fn init(ucc_backend: Option<bool>) -> Self {
-        Self::init_with_rma(ucc_backend, None)
+    /// One-sided benchmarks call this with their window size so the
+    /// symmetric heap is guaranteed to hold the RMA target buffers.
+    pub fn init_with_heap(bytes: usize) -> Self {
+        // Binaries REQUIRE a PMIx launcher: openshmem's bootstrap is
+        // PMIx-native (worker addresses and heap rkeys are exchanged via
+        // PMIx KVS) and there is no standalone fallback. Fail loudly
+        // instead of silently benchmarking nothing (the gups-rs pattern).
+        if std::env::var("PMIX_RANK").is_err() {
+            eprintln!(
+                "osu binaries must be launched under a PMIx launcher (e.g. prterun -np 2 <bin>)."
+            );
+            eprintln!("PMIX_RANK is not set, so no job rank could be determined.");
+            std::process::exit(1);
+        }
+        sym::reserve_symmetric_heap(bytes);
+        openshmem::init::init().unwrap_or_else(|error| panic!("OpenSHMEM init failed: {error}"));
+        let rank = openshmem::init::my_pe()
+            .unwrap_or_else(|error| panic!("shmem_my_pe failed: {error}"))
+            as usize;
+        let size =
+            openshmem::init::n_pes().unwrap_or_else(|error| panic!("shmem_n_pes failed: {error}"));
+        eprintln!("[osu] OpenSHMEM ready (pe={rank}, npes={size})");
+        Self { rank, size }
     }
 
     /// Get the rank of this process.
@@ -485,55 +82,243 @@ impl OsUContext {
         self.size
     }
 
-    /// Get the UCX endpoint to a specific rank.
-    pub fn endpoint(&self, rank: usize) -> &ep::Ep {
-        &self.endpoints[rank]
+    // ── Blocking collectives (openshmem::coll) ─────────────────────────────
+
+    /// Synchronize all ranks.
+    pub fn barrier(&self) {
+        coll::barrier().unwrap_or_else(|error| panic!("shmem barrier failed: {error}"));
     }
 
-    /// Get a reference to the UCX worker.
-    pub fn worker(&self) -> &worker::Worker {
-        &self.worker
-    }
-
-    /// Get a reference to the UCC team (if available).
-    pub fn ucc_team(&self) -> Option<&ucc::team::UccTeam> {
-        self.ucc_team.as_ref()
-    }
-
-    /// Progress the UCX worker (drain pending operations).
-    pub fn progress(&self) {
-        loop {
-            if !self.worker.progress() {
-                break;
-            }
-        }
-    }
-
-    /// Get the remote memory address for a peer (for RMA operations).
-    pub fn remote_mem_addr(&self, peer: usize) -> u64 {
-        self.remote_mem_addrs[peer]
-    }
-
-    /// Unpack the PMIx-exchanged packed remote keys on the peers' endpoints.
+    /// In-place broadcast of `buf` from `root`.
     ///
-    /// Must be called after [`Self::init_with_rma`] (the endpoints must
-    /// exist and be connected) and before the first RMA operation; hold the
-    /// returned [`RemoteKeys`] for as long as RMA operations are issued. A
-    /// live `RemoteKey` borrows its endpoint, so the keys live out here,
-    /// outside the context (see [`RemoteKeys`]).
-    pub fn unpack_remote_keys(&self) -> RemoteKeys<'_> {
-        let mut keys: Vec<Option<RemoteKey<'_>>> = (0..self.size).map(|_| None).collect();
-        for peer in 0..self.size {
-            if peer == self.rank {
-                continue; // No self-endpoint — one-sided self access is direct memory
-            }
-            let Some(packed) = self.packed_rkeys[peer].as_ref() else {
-                continue; // RMA was not enabled, or the peer published no key
-            };
-            let rkey =
-                RemoteKey::unpack(self.endpoint(peer), packed).expect("rkey unpack for peer");
-            keys[peer] = Some(rkey);
+    /// openshmem's broadcast is in-place: the root's `buf` is the source and
+    /// every other rank's `buf` receives it.
+    pub fn bcast(&self, buf: &mut [u8], root: usize) {
+        coll::broadcast::<u8>(root, buf)
+            .unwrap_or_else(|error| panic!("shmem broadcast failed: {error}"));
+    }
+
+    /// Allgather equal-sized contributions; the result holds every rank's
+    /// bytes in rank order.
+    pub fn allgather(&self, send: &[u8]) -> Vec<u8> {
+        coll::collect::<u8>(send).unwrap_or_else(|error| panic!("shmem allgather failed: {error}"))
+    }
+
+    /// Gather equal-sized contributions at `root`; non-roots get an empty
+    /// `Vec`.
+    pub fn gather(&self, send: &[u8], root: usize) -> Vec<u8> {
+        coll::gather::<u8>(root, send)
+            .unwrap_or_else(|error| panic!("shmem gather failed: {error}"))
+    }
+
+    /// Scatter `count`-byte blocks from `root`; the root's `send` must hold
+    /// `size * count` bytes, and the result is this rank's own block.
+    pub fn scatter(&self, send: &[u8], count: usize, root: usize) -> Vec<u8> {
+        coll::scatter::<u8>(root, count, send)
+            .unwrap_or_else(|error| panic!("shmem scatter failed: {error}"))
+    }
+
+    /// All-to-all exchange of equal-sized blocks; `send` must hold
+    /// `size * count` bytes and the result holds the received blocks in
+    /// source-rank order.
+    pub fn alltoall(&self, send: &[u8]) -> Vec<u8> {
+        coll::alltoall::<u8>(send).unwrap_or_else(|error| panic!("shmem alltoall failed: {error}"))
+    }
+
+    // ── Reductions, expressed over the nameable collective surface ─────────
+    //
+    // Byte-wise SUM combinations of equal contributions. These mirror the
+    // tag-fallback expressions the benchmarks previously used (allgather or
+    // gather + a local combine), now carried by openshmem's UCC-backed
+    // collectives.
+
+    /// Allreduce (byte-wise SUM over all ranks' contributions).
+    ///
+    /// Every rank contributes `send.len()` bytes and receives the summed
+    /// bytes. Expressed as allgather + local combine, matching the
+    /// previous tag fallback.
+    pub fn allreduce_sum_u8(&self, send: &[u8]) -> Vec<u8> {
+        let gathered = self.allgather(send);
+        sum_blocks(&gathered, send.len(), self.size)
+    }
+
+    /// Rooted reduce (byte-wise SUM at `root`).
+    ///
+    /// Non-roots get an empty `Vec`. Expressed as gather + local combine at
+    /// the root.
+    pub fn reduce_sum_u8(&self, send: &[u8], root: usize) -> Vec<u8> {
+        let gathered = self.gather(send, root);
+        if gathered.is_empty() {
+            Vec::new()
+        } else {
+            sum_blocks(&gathered, send.len(), self.size)
         }
-        RemoteKeys { keys }
+    }
+
+    /// Reduce-scatter with uniform blocks (byte-wise SUM).
+    ///
+    /// Every rank contributes `send.len()` bytes (divisible by the job
+    /// size); rank `r` receives the reduced block
+    /// `r * block..(r + 1) * block` where `block = len / size`. Expressed
+    /// as allgather + local combine + block slice.
+    pub fn reduce_scatter_sum_u8(&self, send: &[u8]) -> Vec<u8> {
+        let block = send.len() / self.size;
+        let reduced = self.allreduce_sum_u8(send);
+        let start = self.rank * block;
+        reduced[start..start + block].to_vec()
+    }
+
+    // ── f64 timing reductions (min/max/sum across ranks) ────────────────────
+
+    /// Minimum of `value` across all ranks.
+    pub fn allreduce_min_f64(&self, value: f64) -> f64 {
+        self.reduce_f64_bits(value, f64::INFINITY, f64::min)
+    }
+
+    /// Maximum of `value` across all ranks.
+    pub fn allreduce_max_f64(&self, value: f64) -> f64 {
+        self.reduce_f64_bits(value, f64::NEG_INFINITY, f64::max)
+    }
+
+    /// Sum of `value` across all ranks.
+    pub fn allreduce_sum_f64(&self, value: f64) -> f64 {
+        self.reduce_f64_bits(value, 0.0, |acc, item| acc + item)
+    }
+
+    /// Allgather `value`'s bits and combine them locally with `combine`.
+    ///
+    /// The f64 values travel as their `u64` bit patterns (allgather is
+    /// typed, not float-aware), so every rank's value is available for a
+    /// local min/max/sum.
+    /// `as_chunks` (clippy 1.100's suggested replacement for `chunks_exact`)
+    /// is newer than this repo's oldest supported toolchain, so the idiom
+    /// stays and the lint is scoped off here rather than at workspace level.
+    /// `unknown_lints` is allowed first: toolchains older than the lint's
+    /// introduction reject the bare scoped allow as an unknown lint.
+    #[allow(unknown_lints)]
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    fn reduce_f64_bits(&self, value: f64, seed: f64, combine: impl Fn(f64, f64) -> f64) -> f64 {
+        let gathered = self.allgather(&value.to_bits().to_ne_bytes());
+        gathered
+            .chunks_exact(8)
+            .map(|chunk| f64::from_bits(u64::from_ne_bytes(chunk.try_into().unwrap())))
+            .fold(seed, combine)
+    }
+
+    // ── Non-blocking collectives (openshmem::coll `_nb` variants) ──────────
+
+    /// Post a non-blocking barrier.
+    pub fn ibarrier(&self) -> OsURequest<'static> {
+        OsURequest::new(
+            coll::barrier_nb().unwrap_or_else(|error| panic!("shmem ibarrier failed: {error}")),
+        )
+    }
+
+    /// Post a non-blocking in-place broadcast of `buf` from `root`; `buf`
+    /// is borrowed until the request completes.
+    pub fn ibcast<'a>(&self, buf: &'a mut [u8], root: usize) -> OsURequest<'a> {
+        OsURequest::new(
+            coll::broadcast_nb::<u8>(root, buf)
+                .unwrap_or_else(|error| panic!("shmem ibcast failed: {error}")),
+        )
+    }
+
+    /// Post a non-blocking allgather of equal contributions.
+    pub fn iallgather(&self, send: &[u8]) -> OsURequest<'static> {
+        OsURequest::new(
+            coll::collect_nb::<u8>(send)
+                .unwrap_or_else(|error| panic!("shmem iallgather failed: {error}")),
+        )
+    }
+
+    /// Post a non-blocking gather at `root`.
+    pub fn igather(&self, send: &[u8], root: usize) -> OsURequest<'static> {
+        OsURequest::new(
+            coll::gather_nb::<u8>(root, send)
+                .unwrap_or_else(|error| panic!("shmem igather failed: {error}")),
+        )
+    }
+
+    /// Post a non-blocking scatter of `count`-byte blocks from `root`.
+    pub fn iscatter(&self, send: &[u8], count: usize, root: usize) -> OsURequest<'static> {
+        OsURequest::new(
+            coll::scatter_nb::<u8>(root, count, send)
+                .unwrap_or_else(|error| panic!("shmem iscatter failed: {error}")),
+        )
+    }
+
+    /// Post a non-blocking all-to-all exchange of equal-sized blocks.
+    pub fn ialltoall(&self, send: &[u8]) -> OsURequest<'static> {
+        OsURequest::new(
+            coll::alltoall_nb::<u8>(send)
+                .unwrap_or_else(|error| panic!("shmem ialltoall failed: {error}")),
+        )
+    }
+
+    /// Post a non-blocking allreduce (byte-wise SUM).
+    ///
+    /// Expressed as allgather; the request's result holds every rank's
+    /// bytes in rank order, so the caller runs the same local
+    /// [`sum_blocks`] combine the blocking bins use — inside the timed
+    /// wait, not after it.
+    pub fn iallreduce(&self, send: &[u8]) -> OsURequest<'static> {
+        self.iallgather(send)
+    }
+
+    /// Post a non-blocking rooted reduce (byte-wise SUM at `root`).
+    ///
+    /// Expressed as gather; the request's result holds the gathered blocks
+    /// on the root (empty elsewhere) for the local combine.
+    pub fn ireduce(&self, send: &[u8], root: usize) -> OsURequest<'static> {
+        OsURequest::new(
+            coll::gather_nb::<u8>(root, send)
+                .unwrap_or_else(|error| panic!("shmem ireduce failed: {error}")),
+        )
+    }
+
+    /// Post a non-blocking reduce-scatter (byte-wise SUM, uniform blocks).
+    ///
+    /// Expressed as allgather; the request's result holds every rank's
+    /// contribution for the local combine and block slice.
+    pub fn ireduce_scatter(&self, send: &[u8]) -> OsURequest<'static> {
+        self.iallgather(send)
+    }
+}
+
+/// Byte-wise SUM of `ranks` equal blocks of `block_len` bytes, wrapping like
+/// an unsigned char reduction.
+///
+/// Public so the non-blocking reduction bins can run the same combine inside
+/// their timed wait that the blocking bins run inline.
+pub fn sum_blocks(gathered: &[u8], block_len: usize, ranks: usize) -> Vec<u8> {
+    debug_assert_eq!(gathered.len(), block_len * ranks);
+    let mut out = vec![0u8; block_len];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let sum: usize = (0..ranks)
+            .map(|rank| gathered[rank * block_len + i] as usize)
+            .sum();
+        *slot = (sum % 256) as u8;
+    }
+    out
+}
+
+impl Drop for OsUContext {
+    fn drop(&mut self) {
+        openshmem::init::finalize()
+            .unwrap_or_else(|error| panic!("OpenSHMEM finalize failed: {error}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The local combine must wrap like an unsigned-char reduction and
+    /// preserve the block layout.
+    #[test]
+    fn sum_blocks_wraps_like_uchar_sum() {
+        // Three ranks each contributing [200, 1]: 200*3 = 600 % 256 = 88.
+        let gathered = [200u8, 1, 200, 1, 200, 1];
+        assert_eq!(sum_blocks(&gathered, 2, 3), vec![88u8, 3]);
     }
 }

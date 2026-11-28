@@ -1,16 +1,17 @@
 [workspace]
 members = [
     "common",
-    "pt2pt",
     "collective",
-    "congestion",
-    "startup",
     "onesided",
 ]
 resolver = "2"
 
+# openshmem-only port: the workspace's single comms dependency is openshmem-rs
+# (PMIx bootstrap + UCX transport + symmetric heap + UCC collectives all live
+# behind it; ucx-sys/pmix/ucc remain only as openshmem's own transitive
+# dependencies). pt2pt, congestion, and startup are not workspace members on
+# this branch: SHMEM has no tag matching, so the tag-marching family waits on
+# a future SHMEM tag-extension proposal.
 [workspace.dependencies]
 osu-common = { path = "common" }
-ucx-sys = { path = "../ucx-rs" }
-pmix = { path = "../pmix-rs" }
-ucc = { path = "../ucc-rs" }
+openshmem = { path = "../openshmem-rs", features = ["collectives", "device"] }

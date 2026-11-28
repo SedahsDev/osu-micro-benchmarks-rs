@@ -1,6 +1,7 @@
 //! OSU MPI Barrier Latency Test (v7.5.2)
 //!
-//! Measures collective barrier latency using UCX tag-matching barrier fallback.
+//! Measures collective barrier latency on the OpenSHMEM UCC barrier
+//! (`openshmem::coll::barrier`).
 //!
 //! Requires at least 2 processes. Repeatedly calls barrier and reports
 //! min/avg/max latency.
@@ -38,13 +39,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     let mut timer: f64 = 0.0;
 
     for i in 0..(iterations + skip) {
-        if i == skip {
-            // Warmup done, start timing
-        }
-
         let t_start = Wtime::new();
 
-        // UCX tag-matching barrier
         ctx.barrier();
 
         let elapsed_us = t_start.elapsed_us();
@@ -76,7 +72,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init(args.ucc_backend());
+    let ctx = OsUContext::init();
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
@@ -88,5 +84,5 @@ fn main() {
 
     run_benchmark(&ctx, &args);
 
-    // ctx dropped here — finalizes UCX → PMIx in order
+    // ctx dropped here — finalizes OpenSHMEM
 }

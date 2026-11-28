@@ -1,6 +1,9 @@
 //! OSU MPI Bcast Latency Test (v7.5.2)
 //!
-//! Measures broadcast latency using UCX tag-matching fallback.
+//! Measures broadcast latency on the OpenSHMEM UCC broadcast
+//! (`openshmem::coll::broadcast`). openshmem's broadcast is in-place:
+//! the root's buffer is the source and every other rank's buffer
+//! receives it.
 //!
 //! Requires at least 2 processes. Runs bcast with various message sizes,
 //! reporting latency in microseconds.
@@ -30,10 +33,9 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         process::exit(1);
     }
 
-    // Allocate the maximum buffer needed
+    // In-place broadcast buffer — the root's copy is the source
     let max_buf_size = args.max_message_size;
-    let mut sendbuf = vec![0u8; max_buf_size];
-    let mut recvbuf = vec![0u8; max_buf_size];
+    let mut buf = vec![0u8; max_buf_size];
 
     // Barrier so all processes are ready
     ctx.barrier();
@@ -42,17 +44,18 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let iterations = args.get_iterations(msg_size);
         let skip = args.get_skip(msg_size);
 
-        // Initialize send buffer: each byte = rank + 1
-        for item in sendbuf.iter_mut().take(msg_size) {
-            *item = (rank + 1) as u8;
+        // Initialize the root's buffer (in-place broadcast source)
+        if rank == 0 {
+            for item in buf.iter_mut().take(msg_size) {
+                *item = (rank + 1) as u8;
+            }
         }
 
-        let send_slice = &sendbuf[..msg_size];
-        let recv_slice = &mut recvbuf[..msg_size];
+        let buf_slice = &mut buf[..msg_size];
 
         // Warmup iterations
         for _ in 0..skip {
-            ctx.bcast(send_slice, recv_slice, 0);
+            ctx.bcast(buf_slice, 0);
             ctx.barrier();
         }
 
@@ -61,7 +64,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            ctx.bcast(send_slice, recv_slice, 0);
+            ctx.bcast(buf_slice, 0);
             let elapsed_us = t_start.elapsed_us();
             // Barrier after each iteration to synchronize
             ctx.barrier();
@@ -89,7 +92,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init(args.ucc_backend());
+    let ctx = OsUContext::init();
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
@@ -100,4 +103,6 @@ fn main() {
     }
 
     run_benchmark(&ctx, &args);
+
+    // ctx dropped here — finalizes OpenSHMEM
 }

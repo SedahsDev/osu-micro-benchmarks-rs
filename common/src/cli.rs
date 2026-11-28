@@ -245,29 +245,9 @@ pub struct CliArgs {
     /// Run with MPI_IN_PLACE
     #[arg(short = 'l', long = "inplace")]
     pub inplace: bool,
-
-    /// Force UCC backend for collective operations (default: auto-detect)
-    #[arg(long = "ucc", conflicts_with = "no_ucc")]
-    pub ucc: bool,
-
-    /// Disable UCC backend — use UCX tag-matching fallback only
-    #[arg(long = "no-ucc", conflicts_with = "ucc")]
-    pub no_ucc: bool,
 }
 
 impl CliArgs {
-    /// Whether UCC backend should be used for collectives.
-    /// `true` = use UCC, `false` = UCX fallback only, `None` = auto-detect.
-    pub fn ucc_backend(&self) -> Option<bool> {
-        if self.ucc {
-            Some(true)
-        } else if self.no_ucc {
-            Some(false)
-        } else {
-            None // auto-detect
-        }
-    }
-
     /// Parse CLI arguments from std::env::args().
     pub fn parse() -> Self {
         Self::parse_from(std::env::args_os())
@@ -287,23 +267,35 @@ impl CliArgs {
 /// Generate the list of message sizes to benchmark, from min to max using the increment.
 ///
 /// Logic matches the C reference and most existing implementations:
-/// - Start at min_message_size.
+/// - Start at min_message_size (clamped to at least 1 byte — the
+///   collectives reject empty buffers, so size 0 would panic).
 /// - While <= max: push current size, then grow.
-/// - For size==0 special case to 1.
 /// - Exponential growth (multiplication) for sizes <= LARGE_MESSAGE_SIZE.
 /// - Linear growth (addition) for larger sizes (prevents explosion at high MB sizes).
 pub fn message_sizes(args: &CliArgs) -> Vec<usize> {
     let mut sizes = Vec::new();
-    let mut size = args.min_message_size;
+    let mut size = args.min_message_size.max(1);
     while size <= args.max_message_size {
         sizes.push(size);
-        if size == 0 {
-            size = 1;
-        } else if size <= LARGE_MESSAGE_SIZE {
+        if size <= LARGE_MESSAGE_SIZE {
             size *= args.message_size_incr;
         } else {
             size += args.message_size_incr;
         }
     }
     sizes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// `-m 0` must clamp to 1 byte instead of emitting size 0, which the
+    /// collectives reject (empty buffers).
+    #[test]
+    fn message_sizes_clamps_zero_min_to_one() {
+        let args = CliArgs::parse_from(["bin", "-m", "0", "-M", "8", "-e", "2"]);
+        assert_eq!(message_sizes(&args), vec![1, 2, 4, 8]);
+    }
 }

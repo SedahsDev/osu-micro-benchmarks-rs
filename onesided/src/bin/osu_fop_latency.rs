@@ -1,11 +1,15 @@
 //! OSU MPI_Fetch_and_op Latency Test
 //!
-//! Measures one-sided Fetch-and-Op atomic latency using UCX AMO primitives.
-//! Uses `amo_fadd64` (fetch-and-add with reply) to match MPI_Fetch_and_op(MPI_SUM) semantics.
-//! Uses flush for fence-like synchronization.
+//! Measures one-sided Fetch-and-Op latency using OpenSHMEM remote atomics.
 //!
-//! The C reference uses `MPI_Fetch_and_op(sbuf, tbuf, datatype, 1, disp, MPI_SUM, win)`
-//! which atomically adds sbuf to the remote value at tbuf and returns the old value in tbuf.
+//! The C reference does `MPI_Fetch_and_op(sbuf, tbuf, datatype, 1, disp,
+//! MPI_SUM, win)`: atomically add `sbuf` to the remote value and return the
+//! old value. This maps to `rma::atomic_fadd::<u64>` (fetch-and-add), one
+//! per 8-byte chunk of the message, advancing through the target window;
+//! the fetched old values are the reply the benchmark discards.
+//!
+//! Remote atomics require an AMO-capable transport (e.g. rc/ib); on
+//! shared-memory-only transports the op fails loudly at the first call.
 //!
 //! Requires exactly 2 processes.
 //!
@@ -15,26 +19,18 @@
 //! prterun -np 2 ./target/release/osu_fop_latency
 //! ```
 
+use openshmem::rma;
 use osu_common::cli::{CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::OsUContext;
+use osu_common::runtime::{OsUContext, SymWindow};
 use osu_common::timing::{TimingResult, Wtime};
 use std::io;
 use std::process;
 
 /// Run the FOP latency benchmark.
 ///
-/// Rank 0 performs fetch-and-add on Rank 1's registered memory region.
-/// Uses flush for fence-like synchronization (matching default FLUSH sync mode).
-///
-/// The C reference does:
-///   MPI_Fetch_and_op(sbuf, tbuf, data_type, 1, disp, MPI_SUM, win);
-///   MPI_Win_flush(1, win);
-///
-/// We use amo_fadd64(operand=sbuf, remote_addr=tbuf) with reply_buffer set.
-/// For messages < 8 bytes, we pad to u64. For larger messages, we iterate
-/// over 8-byte chunks.
-fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
+/// Rank 0 fetch-and-adds into Rank 1's symmetric window; Rank 1 is passive.
+fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     let rank = ctx.rank();
     let size = ctx.size();
 
@@ -46,55 +42,42 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     }
 
     let partner = 1 - rank;
-    let ep = ctx.endpoint(partner);
-    let worker = ctx.worker();
-
-    // Unpack the peers' remote keys once (a live RemoteKey borrows its
-    // endpoint; hold `keys` for as long as RMA/AMO operations are issued).
-    let keys = ctx.unpack_remote_keys();
-
-    let flush_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
+    let target = win.offset();
 
     for msg_size in message_sizes(args) {
         let iterations = args.get_iterations(msg_size);
         let skip = args.get_skip(msg_size);
 
-        // Allocate send buffer with pattern data
+        // Send buffer with pattern data — the fetch-and-add operands
         let send_buf = vec![1u8; msg_size];
-
-        let remote_addr = ctx.remote_mem_addr(partner);
-        let rkey = keys
-            .rkey(partner)
-            .expect("RMA context required for one-sided benchmark");
 
         let mut result = TimingResult::new();
 
         // Skip warmup iterations
         for _ in 0..skip {
             if rank == 0 {
-                flush_blocking(worker, &flush_param);
-                do_fop(worker, ep, &send_buf, remote_addr, rkey);
-                flush_blocking(worker, &flush_param);
-            } else {
-                flush_blocking(worker, &flush_param);
-                flush_blocking(worker, &flush_param);
+                do_fop(partner, target, &send_buf);
             }
         }
+
+        // Hold the passive target PE here until the origin's warmup for
+        // this size is done — it must not race ahead through the sizes.
+        ctx.barrier();
 
         // Timed iterations
         for _ in 0..iterations {
             let start = Wtime::new();
             if rank == 0 {
-                flush_blocking(worker, &flush_param);
-                do_fop(worker, ep, &send_buf, remote_addr, rkey);
-                flush_blocking(worker, &flush_param);
-            } else {
-                flush_blocking(worker, &flush_param);
-                flush_blocking(worker, &flush_param);
+                do_fop(partner, target, &send_buf);
             }
             let elapsed = start.elapsed_us();
             result.add(elapsed);
         }
+
+        // Keep the target PE in the job until the origin's timed window
+        // for this size completes; neither rank may drop the symmetric
+        // window or finalize while the other is still timing.
+        ctx.barrier();
 
         if rank == 0 {
             let stdout = io::stdout();
@@ -111,64 +94,43 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     }
 }
 
-/// Perform fetch-and-op (fetch-and-add) using amo_fadd64.
-///
-/// The fetch variants require a reply_buffer to receive the old value.
-/// For messages <= 8 bytes, we do a single amo_fadd64.
-/// For larger messages, we iterate over 8-byte chunks.
-fn do_fop(
-    worker: &ucx_sys::worker::Worker,
-    ep: &ucx_sys::ep::Ep,
-    buf: &[u8],
-    remote_addr: u64,
-    rkey: &ucx_sys::rma::RemoteKey,
-) {
+/// Fetch-and-add `buf` into the partner's window, one atomic per 8-byte
+/// chunk (padded remainder included); the fetched old values are discarded,
+/// as the benchmark only measures the round trip.
+// `chunks_exact` with a constant size trips clippy 1.100's
+// chunks_exact_to_as_chunks; as_chunks is newer than this repo's
+// oldest supported toolchain, so scope the lint off (unknown_lints
+// first: older toolchains reject the bare scoped allow).
+#[allow(unknown_lints)]
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn do_fop(partner: usize, target: usize, buf: &[u8]) {
     if buf.is_empty() {
         return;
     }
-
-    if buf.len() <= 8 {
-        let mut padded = [0u8; 8];
-        padded[..buf.len()].copy_from_slice(buf);
-        let operand = u64::from_le_bytes(padded);
-        let _old = osu_common::runtime::amo_fadd64_blocking(ep, worker, operand, remote_addr, rkey)
-            .expect("amo_fadd64"); // old value (discarded for benchmark)
-    } else {
-        let chunks = buf.chunks_exact(8);
-        let remainder = chunks.remainder();
-
-        for chunk in chunks {
-            let operand = u64::from_le_bytes(chunk.try_into().unwrap());
-            let _old =
-                osu_common::runtime::amo_fadd64_blocking(ep, worker, operand, remote_addr, rkey)
-                    .expect("amo_fadd64"); // old value (discarded for benchmark)
-        }
-
-        if !remainder.is_empty() {
-            let mut padded = [0u8; 8];
-            padded[..remainder.len()].copy_from_slice(remainder);
-            let operand = u64::from_le_bytes(padded);
-            let _old =
-                osu_common::runtime::amo_fadd64_blocking(ep, worker, operand, remote_addr, rkey)
-                    .expect("amo_fadd64"); // old value (discarded for benchmark)
-        }
+    let chunks = buf.chunks_exact(8);
+    let remainder = chunks.remainder();
+    for (i, chunk) in chunks.enumerate() {
+        let operand = u64::from_le_bytes(chunk.try_into().unwrap());
+        let _old =
+            rma::atomic_fadd::<u64>(partner, target + i * 8, operand).expect("shmem atomic_fadd");
     }
-}
-
-/// Flush the worker until all outstanding operations complete.
-fn flush_blocking(worker: &ucx_sys::worker::Worker, param: &ucx_sys::RequestParam) {
-    osu_common::runtime::flush_blocking(worker, param);
+    if !remainder.is_empty() {
+        let mut padded = [0u8; 8];
+        padded[..remainder.len()].copy_from_slice(remainder);
+        let operand = u64::from_le_bytes(padded);
+        let offset = buf.len() / 8 * 8;
+        let _old =
+            rma::atomic_fadd::<u64>(partner, target + offset, operand).expect("shmem atomic_fadd");
+    }
 }
 
 fn main() {
     let args = CliArgs::parse();
 
-    // Allocate a target buffer for RMA registration
-    let max_size = args.max_message_size;
-    let mut rma_target = vec![0u8; max_size];
-
-    // Create the unified runtime context with RMA support
-    let ctx = OsUContext::init_with_rma(args.ucc_backend(), Some(&mut rma_target));
+    // The symmetric window must hold the largest message
+    let window_bytes = args.max_message_size;
+    let ctx = OsUContext::init_with_heap(window_bytes);
+    let win = SymWindow::alloc(window_bytes);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
@@ -178,5 +140,5 @@ fn main() {
         output::print_latency_header(&mut out);
     }
 
-    run_benchmark(&ctx, &args);
+    run_benchmark(&ctx, &win, &args);
 }

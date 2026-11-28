@@ -1,14 +1,17 @@
 //! OSU MPI_Get_accumulate Latency Test
 //!
-//! Measures one-sided Get_accumulate latency using UCX AMO + RMA primitives.
-//! Uses amo_fadd64 (fetch-and-add) to match MPI_Get_accumulate(MPI_SUM) semantics.
-//! Uses flush for fence-like synchronization.
+//! Measures one-sided Get-accumulate latency using OpenSHMEM remote
+//! atomics.
 //!
-//! The C reference uses:
-//!   MPI_Get_accumulate(sbuf, size, MPI_CHAR, cbuf, size, MPI_CHAR, 1, disp, size, MPI_CHAR, MPI_SUM, win);
-//! which atomically adds sbuf to the remote location and stores the old value in cbuf.
+//! The C reference does `MPI_Get_accumulate(sbuf, tbuf, datatype, 1, disp,
+//! MPI_SUM, win)`: atomically add `sbuf` to the remote value and return the
+//! OLD remote value in `tbuf`. This maps to `rma::atomic_fadd::<u64>`
+//! (fetch-and-add), one per 8-byte chunk of the message, with the fetched
+//! old values stored into the compare buffer — the fetch result is the
+//! "get" half of the operation.
 //!
-//! Unlike CAS/FOP, get_accumulate operates on variable-length byte buffers (MPI_CHAR).
+//! Remote atomics require an AMO-capable transport (e.g. rc/ib); on
+//! shared-memory-only transports the op fails loudly at the first call.
 //!
 //! Requires exactly 2 processes.
 //!
@@ -18,25 +21,19 @@
 //! prterun -np 2 ./target/release/osu_get_acc_latency
 //! ```
 
+use openshmem::rma;
 use osu_common::cli::{CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::OsUContext;
+use osu_common::runtime::{OsUContext, SymWindow};
 use osu_common::timing::{TimingResult, Wtime};
 use std::io;
 use std::process;
 
-/// Run the Get_accumulate latency benchmark.
+/// Run the Get-accumulate latency benchmark.
 ///
-/// Rank 0 performs fetch-and-add (get_accumulate) on Rank 1's registered memory region.
-/// Uses flush for fence-like synchronization.
-///
-/// The C reference does:
-///   MPI_Get_accumulate(sbuf, size, MPI_CHAR, cbuf, size, MPI_CHAR, 1, disp, size, MPI_CHAR, MPI_SUM, win);
-///   MPI_Win_flush(1, win);
-///
-/// We emulate this with amo_fadd64 per 8-byte chunk of the buffer.
-/// The reply buffer receives the old value (matching the cbuf in MPI_Get_accumulate).
-fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
+/// Rank 0 get-accumulates into Rank 1's symmetric window, storing the old
+/// remote values; Rank 1 is passive.
+fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     let rank = ctx.rank();
     let size = ctx.size();
 
@@ -48,56 +45,44 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     }
 
     let partner = 1 - rank;
-    let ep = ctx.endpoint(partner);
-    let worker = ctx.worker();
-
-    // Unpack the peers' remote keys once (a live RemoteKey borrows its
-    // endpoint; hold `keys` for as long as RMA/AMO operations are issued).
-    let keys = ctx.unpack_remote_keys();
-
-    let flush_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
+    let target = win.offset();
 
     for msg_size in message_sizes(args) {
         let iterations = args.get_iterations(msg_size);
         let skip = args.get_skip(msg_size);
 
-        // Allocate send buffer (sbuf) and compare/receive buffer (cbuf)
+        // Send buffer with pattern data — the accumulate operands
         let send_buf = vec![1u8; msg_size];
+        // The compare buffer receives the old remote values (the "get")
         let mut compare_buf = vec![0u8; msg_size];
-
-        let remote_addr = ctx.remote_mem_addr(partner);
-        let rkey = keys
-            .rkey(partner)
-            .expect("RMA context required for one-sided benchmark");
 
         let mut result = TimingResult::new();
 
         // Skip warmup iterations
         for _ in 0..skip {
             if rank == 0 {
-                flush_blocking(worker, &flush_param);
-                do_get_acc(worker, ep, &send_buf, &mut compare_buf, remote_addr, rkey);
-                flush_blocking(worker, &flush_param);
-            } else {
-                flush_blocking(worker, &flush_param);
-                flush_blocking(worker, &flush_param);
+                do_get_acc(partner, target, &send_buf, &mut compare_buf);
             }
         }
+
+        // Hold the passive target PE here until the origin's warmup for
+        // this size is done — it must not race ahead through the sizes.
+        ctx.barrier();
 
         // Timed iterations
         for _ in 0..iterations {
             let start = Wtime::new();
             if rank == 0 {
-                flush_blocking(worker, &flush_param);
-                do_get_acc(worker, ep, &send_buf, &mut compare_buf, remote_addr, rkey);
-                flush_blocking(worker, &flush_param);
-            } else {
-                flush_blocking(worker, &flush_param);
-                flush_blocking(worker, &flush_param);
+                do_get_acc(partner, target, &send_buf, &mut compare_buf);
             }
             let elapsed = start.elapsed_us();
             result.add(elapsed);
         }
+
+        // Keep the target PE in the job until the origin's timed window
+        // for this size completes; neither rank may drop the symmetric
+        // window or finalize while the other is still timing.
+        ctx.barrier();
 
         if rank == 0 {
             let stdout = io::stdout();
@@ -114,78 +99,50 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     }
 }
 
-/// Perform get_accumulate using amo_fadd64 per 8-byte chunk.
-///
-/// The reply buffer receives the old value at each chunk, matching
-/// MPI_Get_accumulate's behavior of storing original data in cbuf.
-fn do_get_acc(
-    worker: &ucx_sys::worker::Worker,
-    ep: &ucx_sys::ep::Ep,
-    send_buf: &[u8],
-    compare_buf: &mut [u8],
-    remote_addr: u64,
-    rkey: &ucx_sys::rma::RemoteKey,
-) {
-    if send_buf.is_empty() {
+/// Get-accumulate `buf` into the partner's window, one fetch-and-add per
+/// 8-byte chunk (padded remainder included); the fetched old values land
+/// in `compare_buf`, matching MPI_Get_accumulate's result buffer.
+// `chunks_exact` with a constant size trips clippy 1.100's
+// chunks_exact_to_as_chunks; as_chunks is newer than this repo's
+// oldest supported toolchain, so scope the lint off (unknown_lints
+// first: older toolchains reject the bare scoped allow).
+#[allow(unknown_lints)]
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn do_get_acc(partner: usize, target: usize, buf: &[u8], old_values: &mut [u8]) {
+    if buf.is_empty() {
         return;
     }
-
-    if send_buf.len() <= 8 {
-        let mut padded = [0u8; 8];
-        padded[..send_buf.len()].copy_from_slice(send_buf);
-        let operand = u64::from_le_bytes(padded);
-        let reply =
-            osu_common::runtime::amo_fadd64_blocking(ep, worker, operand, remote_addr, rkey)
-                .expect("amo_fadd64");
-        // Store old value in compare buffer
-        let reply_bytes = reply.to_le_bytes();
-        compare_buf[..send_buf.len()].copy_from_slice(&reply_bytes[..send_buf.len()]);
-    } else {
-        let chunk_count = send_buf.len() / 8;
-        let remainder_offset = chunk_count * 8;
-
-        for i in 0..chunk_count {
-            let chunk_offset = i * 8;
-            let operand =
-                u64::from_le_bytes(send_buf[chunk_offset..chunk_offset + 8].try_into().unwrap());
-            let reply =
-                osu_common::runtime::amo_fadd64_blocking(ep, worker, operand, remote_addr, rkey)
-                    .expect("amo_fadd64");
-            compare_buf[chunk_offset..chunk_offset + 8].copy_from_slice(&reply.to_le_bytes());
-        }
-
-        if remainder_offset < send_buf.len() {
-            let remainder = &send_buf[remainder_offset..];
-            let mut padded = [0u8; 8];
-            padded[..remainder.len()].copy_from_slice(remainder);
-            let operand = u64::from_le_bytes(padded);
-            let reply =
-                osu_common::runtime::amo_fadd64_blocking(ep, worker, operand, remote_addr, rkey)
-                    .expect("amo_fadd64");
-            let reply_bytes = reply.to_le_bytes();
-            let comp_rem = &mut compare_buf[remainder_offset..];
-            if !comp_rem.is_empty() {
-                let copy_len = remainder.len().min(comp_rem.len());
-                comp_rem[..copy_len].copy_from_slice(&reply_bytes[..copy_len]);
-            }
+    let chunks = buf.chunks_exact(8);
+    let remainder = chunks.remainder();
+    for (i, chunk) in chunks.enumerate() {
+        let operand = u64::from_le_bytes(chunk.try_into().unwrap());
+        let old =
+            rma::atomic_fadd::<u64>(partner, target + i * 8, operand).expect("shmem atomic_fadd");
+        if old_values.len() >= (i + 1) * 8 {
+            old_values[i * 8..(i + 1) * 8].copy_from_slice(&old.to_le_bytes());
         }
     }
-}
-
-/// Flush the worker until all outstanding operations complete.
-fn flush_blocking(worker: &ucx_sys::worker::Worker, param: &ucx_sys::RequestParam) {
-    osu_common::runtime::flush_blocking(worker, param);
+    if !remainder.is_empty() {
+        let mut padded = [0u8; 8];
+        padded[..remainder.len()].copy_from_slice(remainder);
+        let operand = u64::from_le_bytes(padded);
+        let offset = buf.len() / 8 * 8;
+        let old =
+            rma::atomic_fadd::<u64>(partner, target + offset, operand).expect("shmem atomic_fadd");
+        if old_values.len() >= offset + remainder.len() {
+            old_values[offset..offset + remainder.len()]
+                .copy_from_slice(&old.to_le_bytes()[..remainder.len()]);
+        }
+    }
 }
 
 fn main() {
     let args = CliArgs::parse();
 
-    // Allocate a target buffer for RMA registration
-    let max_size = args.max_message_size;
-    let mut rma_target = vec![0u8; max_size];
-
-    // Create the unified runtime context with RMA support
-    let ctx = OsUContext::init_with_rma(args.ucc_backend(), Some(&mut rma_target));
+    // The symmetric window must hold the largest message
+    let window_bytes = args.max_message_size;
+    let ctx = OsUContext::init_with_heap(window_bytes);
+    let win = SymWindow::alloc(window_bytes);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
@@ -199,5 +156,5 @@ fn main() {
         output::print_latency_header(&mut out);
     }
 
-    run_benchmark(&ctx, &args);
+    run_benchmark(&ctx, &win, &args);
 }

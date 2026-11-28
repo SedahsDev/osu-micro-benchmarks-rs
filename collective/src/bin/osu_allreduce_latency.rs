@@ -1,22 +1,30 @@
-//! OSU MPI Allreduce Latency Test (v7.5.2)
+//! OSU MPI Allreduce Latency Test
 //!
-//! Measures allreduce latency using UCX tag-matching fallback.
+//! Measures allreduce latency with a byte-wise SUM. openshmem's
+//! reduction-taking entry points are not nameable from this workspace
+//! (their `UccReductionOp` operand is not re-exported by openshmem), so
+//! the allreduce is expressed as an allgather plus a local byte-wise SUM
+//! — the same expression the previous tag fallback used.
 //!
-//! Requires at least 2 processes. Runs allreduce with various message sizes,
-//! reporting latency in microseconds.
+//! Requires at least 2 processes.
 //!
 //! # Usage
 //!
 //! ```bash
 //! prterun -np 2 ./target/release/osu_allreduce_latency
 //! ```
-
 use osu_common::cli::{CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
 use osu_common::runtime::OsUContext;
 use osu_common::timing::Wtime;
 use std::io;
 use std::process;
+
+/// Perform a blocking allreduce (allgather + local byte-wise SUM).
+fn allreduce_blocking(ctx: &OsUContext, sendbuf: &[u8], recvbuf: &mut [u8]) {
+    let reduced = ctx.allreduce_sum_u8(sendbuf);
+    recvbuf.copy_from_slice(&reduced);
+}
 
 /// Run the allreduce latency benchmark.
 fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
@@ -42,18 +50,18 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let iterations = args.get_iterations(msg_size);
         let skip = args.get_skip(msg_size);
 
-        // Initialize send buffer: each byte = rank + 1 (for validation-like pattern)
+        // Initialize send buffer
         for item in sendbuf.iter_mut().take(msg_size) {
             *item = (rank + 1) as u8;
         }
 
         // Use the slice for this message size
-        let send_slice = &mut sendbuf[..msg_size];
+        let send_slice = &sendbuf[..msg_size];
         let recv_slice = &mut recvbuf[..msg_size];
 
         // Warmup iterations
         for _ in 0..skip {
-            allreduce_ucx_fallback(ctx, send_slice, recv_slice, msg_size);
+            allreduce_blocking(ctx, send_slice, recv_slice);
             ctx.barrier();
         }
 
@@ -62,7 +70,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            allreduce_ucx_fallback(ctx, send_slice, recv_slice, msg_size);
+            allreduce_blocking(ctx, send_slice, recv_slice);
             let elapsed_us = t_start.elapsed_us();
             // Barrier after each iteration to synchronize
             ctx.barrier();
@@ -87,86 +95,10 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     }
 }
 
-/// UCX-based allreduce using all-gather + local sum.
-fn allreduce_ucx_fallback(ctx: &OsUContext, sendbuf: &[u8], recvbuf: &mut [u8], msg_size: usize) {
-    let rank = ctx.rank();
-    let size = ctx.size();
-
-    if size <= 1 {
-        recvbuf.copy_from_slice(sendbuf);
-        return;
-    }
-
-    let tag_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
-    const ALLREDUCE_TAG: u64 = 0xBADDEF01;
-    const TAG_MASK: u64 = u64::MAX;
-
-    let total_size = msg_size * size;
-    let mut gathered = vec![0u8; total_size];
-
-    let my_offset = rank * msg_size;
-    gathered[my_offset..my_offset + msg_size].copy_from_slice(sendbuf);
-
-    let worker = ctx.worker();
-
-    // Post every recv before any send: above the rendezvous threshold a
-    // blocking send cannot finish until the peer posts its matching recv,
-    // so a send-first order deadlocks symmetric collectives.
-    let mut recv_reqs: Vec<Option<ucx_sys::TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
-    for peer in 0..size {
-        if peer == rank {
-            recv_reqs.push(None);
-            continue;
-        }
-        let buf = vec![0u8; msg_size];
-        match worker.tag_recv(buf, ALLREDUCE_TAG, TAG_MASK, &tag_param) {
-            Ok(ucx_sys::Completion::Pending(req)) => recv_reqs.push(Some(req)),
-            Ok(ucx_sys::Completion::Immediate((data, _info))) => {
-                let peer_offset = peer * msg_size;
-                gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
-                recv_reqs.push(None);
-            }
-            Err(_) => recv_reqs.push(None),
-        }
-    }
-
-    // Send our data to all peers
-    for peer in 0..size {
-        if peer != rank {
-            osu_common::runtime::send_blocking(
-                ctx.endpoint(peer),
-                worker,
-                sendbuf.to_vec(),
-                ALLREDUCE_TAG,
-                &tag_param,
-            )
-            .expect("allreduce latency send");
-        }
-    }
-
-    // Wait for the posted recvs and copy into place
-    for (peer, slot) in recv_reqs.iter_mut().enumerate() {
-        if peer == rank {
-            continue;
-        }
-        if let Some(req) = slot.take() {
-            let (data, _info) = osu_common::runtime::recv_wait(worker, req);
-            let peer_offset = peer * msg_size;
-            gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
-        }
-    }
-
-    // Perform local sum (mod 256 for u8)
-    for (i, item) in recvbuf.iter_mut().enumerate().take(msg_size) {
-        let sum: u16 = (0..size).map(|r| gathered[r * msg_size + i] as u16).sum();
-        *item = (sum % 256) as u8;
-    }
-}
-
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init(args.ucc_backend());
+    let ctx = OsUContext::init();
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
@@ -181,4 +113,6 @@ fn main() {
     }
 
     run_benchmark(&ctx, &args);
+
+    // ctx dropped here — finalizes OpenSHMEM
 }

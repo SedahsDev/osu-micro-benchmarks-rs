@@ -40,16 +40,20 @@ impl MemKind {
         !matches!(self, MemKind::Host)
     }
 
-    /// The UCX memory type to pass as `UCP_OP_ATTR_FIELD_MEMORY_TYPE` on send/recv/put/get.
+    /// The memory type to declare on transfer parameters, for the future
+    /// `*_ptr` device entry points.
     ///
-    /// Declaring the type matters even for correctness of transport selection: without it UCX
-    /// probes the buffer, and on a build without CUDA support it will classify a device pointer
-    /// as host memory and quietly take a path that cannot work.
-    pub fn ucx_memory_type(self) -> ucx_sys::MemoryType {
+    /// Declaring the type matters even for correctness of transport
+    /// selection: without it UCX probes the buffer, and on a build without
+    /// CUDA support it will classify a device pointer as host memory and
+    /// quietly take a path that cannot work. The seam is openshmem's
+    /// `MemoryType` (`openshmem` feature `device`), a local enum openshmem
+    /// keeps independent of the ucx-sys binding.
+    pub fn memory_type(self) -> openshmem::device::MemoryType {
         match self {
-            MemKind::Host => ucx_sys::MemoryType::Host,
-            MemKind::Device => ucx_sys::MemoryType::Cuda,
-            MemKind::Managed => ucx_sys::MemoryType::CudaManaged,
+            MemKind::Host => openshmem::device::MemoryType::Host,
+            MemKind::Device => openshmem::device::MemoryType::Cuda,
+            MemKind::Managed => openshmem::device::MemoryType::CudaManaged,
         }
     }
 

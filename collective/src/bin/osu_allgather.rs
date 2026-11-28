@@ -1,9 +1,10 @@
 //! OSU MPI Allgather Latency Test (v7.5.2)
 //!
-//! Measures allgather latency using UCX tag-matching fallback.
+//! Measures allgather latency on the OpenSHMEM UCC allgather
+//! (`openshmem::coll::collect`); the result holds every rank's
+//! contribution in rank order.
 //!
-//! Requires at least 2 processes. Runs allgather with various message sizes,
-//! reporting latency in microseconds.
+//! Requires at least 2 processes.
 //!
 //! # Usage
 //!
@@ -52,7 +53,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
         // Warmup iterations
         for _ in 0..skip {
-            ctx.allgather(send_slice, recv_slice, msg_size);
+            let gathered = ctx.allgather(send_slice);
+            recv_slice.copy_from_slice(&gathered);
             ctx.barrier();
         }
 
@@ -61,8 +63,9 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            ctx.allgather(send_slice, recv_slice, msg_size);
+            let gathered = ctx.allgather(send_slice);
             let elapsed_us = t_start.elapsed_us();
+            recv_slice.copy_from_slice(&gathered);
             // Barrier after each iteration to synchronize
             ctx.barrier();
 
@@ -89,7 +92,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init(args.ucc_backend());
+    let ctx = OsUContext::init();
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
@@ -104,4 +107,6 @@ fn main() {
     }
 
     run_benchmark(&ctx, &args);
+
+    // ctx dropped here — finalizes OpenSHMEM
 }

@@ -2,17 +2,16 @@
 
 Rust reimplementation of the [OSU Micro-Benchmarks 7.5.2](https://mvapich.cse.ohio-state.edu/benchmarks/) suite.
 
-Stack: **pmix-rs** (bootstrap) + **ucx-sys** (pt2pt/RMA) + **ucc/UCX** (collectives). The **openshmem::coll** routing layer is implemented behind a flag that is currently disabled pending lifecycle integration.
+Stack: **openshmem-rs** is the workspace's only communication dependency (PMIx
+bootstrap, UCX transport, symmetric heap, and UCC collectives all live behind
+`openshmem::init`). `ucx-sys`, `pmix`, and `ucc` remain only as openshmem's own
+transitive dependencies — no osu crate names them.
 
-Collective boundary: the current `openshmem::coll` API only provides barrier,
-broadcast, equal-sized allgather (`collect`), and in-place sum allreduce
-(`reduce`). Gather, scatter, alltoall, root-directed
-reduce, reduce-scatter, variable-count, and neighborhood operations remain on
-the existing direct-UCX paths and are marked `TODO(openshmem)` until the API
-grows matching operations. The OpenSHMEM routing layer is currently disabled (the flag is
-hardcoded `false`) pending resolution of its double-initialization with the
-existing `OsUContext` lifecycle. Benchmarks therefore continue to use the
-proven UCC/UCX path; the OpenSHMEM path will activate once the flag is wired.
+Scope (openshmem-only port): **onesided + collectives**. SHMEM has no tag
+matching, so the tag-marching families — `pt2pt`, `congestion`, `startup` —
+are not workspace members on this branch; they return with a future SHMEM
+tag-extension proposal. The collective `v`/`w`/neighbor/persistent bins are
+dropped for the same reason (git history retains them).
 
 Full code review: [`REVIEW.md`](./REVIEW.md).
 
@@ -27,84 +26,71 @@ export LD_LIBRARY_PATH=$PMIX_PREFIX/lib:$UCX_PREFIX/lib:$UCC_PREFIX/lib${LD_LIBR
 cargo build --release --workspace
 ```
 
-Workspace members: `common`, `pt2pt`, `collective`, `onesided`, `congestion`, `startup`.
+Workspace members: `common`, `collective`, `onesided`.
 
-The build command above can be run from the workspace root; the sibling path dependencies must be available at the paths configured in `Cargo.toml`.
+The build command above can be run from the workspace root; the sibling path
+dependency (`../openshmem-rs`) must be available at the path configured in
+`Cargo.toml`.
 
-### OpenSHMEM compatibility boundary
+### OpenSHMEM runtime model
 
-The `openshmem` dependency is **optional** and feature-gated (`cargo build
---workspace --features osu-collective/openshmem` to opt in; default builds
-do not resolve or build `../openshmem-rs` at all). Behind that feature,
-`osu-common` routes supported collectives through the `openshmem::coll`
-API. The routing itself is currently disabled by an intentionally hardcoded
-`false` flag: OpenSHMEM performs its own PMIx bootstrap and creates a second
-UCX worker, so enabling it alongside the existing `OsUContext` would
-**double-initialize the process — never call `openshmem::init` while an
-`OsUContext` is live**. Benchmarks therefore continue to use the proven
-UCC/UCX path until the lifecycle integration is resolved and the flag is
-wired.
+`osu-common` owns exactly one OpenSHMEM lifecycle per process: binaries
+require a PMIx launcher (`PMIX_RANK` must be set — the context fails loudly
+otherwise, like gups-rs) and `OsUContext::init` wraps `openshmem::init`.
+Drop of the context runs `openshmem::finalize` (fence-ordered teardown).
 
-Gather, scatter,
-alltoall, reduce-scatter, variable-count, neighborhood, and nonblocking
-`OsURequest` adapters are not yet wired; their direct UCX implementations are
-retained and marked `TODO(openshmem)`.
+One-sided benchmarks allocate their RMA target windows from the OpenSHMEM
+symmetric heap (`symheap::malloc` + `malloc_local_ptr`) and address peers by
+byte offset. `OsUContext::init_with_heap` reserves the heap
+(`SHMEM_SYMMETRIC_SIZE`) and selects UCX-allocated segments
+(`SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx`) so the windows are reachable
+cross-process on transports without RDMA; explicit user settings are honored.
+
+Collectives map onto `openshmem::coll` (barrier, broadcast, allgather
+`collect`, gather, scatter, alltoall, plus the `_nb` variants). openshmem's
+reduction-taking entry points (`reduce`/`reduce_rooted`/`reduce_scatter`)
+take a `ucc::UccReductionOp` operand that openshmem does not re-export, and
+this workspace must not name the binding crates — so reductions are
+expressed over the nameable surface (allgather/gather + local byte-wise SUM),
+the same expression the previous tag fallback used. When openshmem re-exports
+its reduction-op enum, these map 1:1 onto the native operations.
 
 ## Status (truthful snapshot)
 
-Roughly **~50 / 66** binaries have real logic; remaining are stubs (persistent collectives, startup, many neighborhood).
-
-### Point-to-point (`pt2pt/`)
-
-| Benchmark | Status |
-|---|---|
-| `osu_latency`, `osu_bw`, `osu_bibw` | Implemented |
-| `osu_mbw_mr`, `osu_multi_lat` | Implemented |
-| `osu_latency_mp`, `osu_latency_mt` | Implemented |
-| `osu_partitioned_latency` | Implemented |
-| Persistent pt2pt variants | Stub / partial |
+**31 binaries** on this branch (9 one-sided, 22 collective), all with real
+logic on the OpenSHMEM surface.
 
 ### Collectives (`collective/`)
 
 | Class | Status |
 |---|---|
-| Blocking (allreduce, barrier, bcast, gather*, scatter*, alltoall*, reduce*, …) | Mostly implemented (UCC + UCX fallback) |
-| Non-blocking `osu_i*` | Many implemented via `OsURequest` |
-| Persistent `*_persistent` | **Stub** (~14 binaries) |
-| Neighborhood `osu_neighbor_*` / `osu_ineighbor_*` | **Stub** (plan in `docs/`) |
+| Blocking (barrier, bcast, allgather, gather, scatter, alltoall, reduce, reduce_scatter(_block), allreduce, allreduce_bw, allreduce_latency) | Implemented on `openshmem::coll` |
+| Non-blocking `osu_i*` (ibarrier, ibcast, iallgather, igather, iscatter, ialltoall, iallreduce, ireduce, ireduce_scatter(_block)) | Implemented on the `coll` `_nb` variants |
+| `v`/`w`/neighbor/persistent bins | Dropped on this branch (need tag messaging; return with the SHMEM tag-extension proposal) |
 
 ### One-sided (`onesided/`)
 
 | Class | Status |
 |---|---|
-| put/get/acc latency & bandwidth, CAS, FOP, etc. | Implemented (RMA; needs RDMA TLS) |
+| put/get latency & bandwidth (incl. bidirectional, non-blocking request windows) | Implemented on `openshmem::rma` + symmetric-heap windows |
+| acc / fop / cas / get_acc latency | Implemented on `openshmem::rma` remote atomics (`atomic_add` / `atomic_fadd` / `atomic_cswap`) |
 
-### Congestion
+### Point-to-point, congestion, startup
 
-| Benchmark | Status |
-|---|---|
-| `osu_bw_fan_in`, `osu_bw_fan_out` | Implemented |
-
-### Startup
-
-| Benchmark | Status |
-|---|---|
-| `osu_hello` | ✅ Implemented |
-| `osu_init` | ✅ Implemented |
-| Collective `*_persistent` binaries | 🔲 Planned (exit 77) — see `docs/PLANNED.md` |
+Not workspace members on this branch — SHMEM has no tag matching. The crates
+remain in the tree (unbuilt) and return with a future SHMEM tag-extension
+proposal.
 
 ## Running
 
 Needs a PMIx-aware launcher (`prterun` / `srun`):
 
 ```bash
-# Point-to-point: 2 processes
-prterun -np 2 ./target/release/osu_latency
-
 # Collectives: 2+ processes
 prterun -np 4 ./target/release/osu_allreduce
 
-# Onesided RMA: needs RMA-capable UCX TLS (not plain TCP)
+# Onesided RMA: 2 processes (works on sm transports via the
+# UCX-allocated symmetric heap; remote atomics need an AMO-capable transport)
 prterun -np 2 ./target/release/osu_put_latency
 ```
 
