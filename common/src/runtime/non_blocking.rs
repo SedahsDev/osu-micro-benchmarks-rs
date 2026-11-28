@@ -5,63 +5,125 @@
 //!
 //! Provides `OsURequest` as the request handle for non-blocking collectives,
 //! and `i*` methods on `OsUContext` that return `OsURequest` handles.
+//!
+//! The handle borrows the `OsUContext`'s worker (`OsURequest<'w>`): every
+//! in-flight send/receive owns its payload buffer until completion (the
+//! ucx-rs ownership model), so the request keeps the owned buffers alive
+//! and hands the received payload to the caller as `test`/`wait` completes
+//! them. This also fixes the latent use-after-free of the previous
+//! implementation, whose posted receives pointed at stack buffers that went
+//! out of scope while the request was still pending.
 
 #![allow(clippy::needless_range_loop)]
 
-use ucx_sys::RequestParamBuilder;
+use ucx_sys::worker::Worker;
+use ucx_sys::{Completion, OwningRequest, RequestParamBuilder, TagRecvRequest};
 
 use crate::runtime::context::OsUContext;
 
 /// Handle for a non-blocking collective operation.
 ///
-/// Wraps the internal UCX requests and state needed to complete
-/// an `i*` collective. Call `test()` to check completion or `wait()`
+/// Wraps the in-flight UCX requests — and the buffers they own — needed to
+/// complete an `i*` collective. Call `test()` to check completion or `wait()`
 /// to block until done (equivalent to the blocking `*` variant).
-pub struct OsURequest {
-    /// Pending tag receive requests, one per peer (None for self).
-    recv_reqs: Vec<Option<ucx_sys::Request>>,
-    /// Worker reference (raw pointer to avoid tying `'a` across all i* APIs).
+///
+/// The `'w` lifetime borrows the `OsUContext`'s worker: a request never
+/// outlives the context that posted it.
+pub struct OsURequest<'w> {
+    /// Pending tag receive requests, one per peer (None for self/completed).
+    ///
+    /// Each request owns its receive buffer until completion; the payload is
+    /// delivered to `dst` when it arrives.
+    recv_reqs: Vec<Option<TagRecvRequest<'w, Vec<u8>>>>,
+    /// In-flight tag sends; each owns its payload until completion.
+    send_reqs: Vec<OwningRequest<'w, Vec<u8>>>,
+    /// Where completed receive payloads are delivered: the caller's `recvbuf`
+    /// for the single-receive collectives (ibcast, iscatter, iscatterv).
+    /// Null when the collective has no caller-visible receive buffer.
     ///
     /// # Safety invariants
-    /// - Non-null only when `remaining > 0` or multi-rank work was posted.
-    /// - When non-null, the `OsUContext` that created this request must outlive it.
-    /// - Never free or move the Worker while this request is live.
-    worker: *const ucx_sys::worker::Worker,
-    /// Remaining peers to wait for.
+    /// - When non-null, the buffer (the `recvbuf` slice passed to the
+    ///   originating `i*` call) must stay alive and unaliased until this
+    ///   request completes or is dropped. Every call site holds `recvbuf`
+    ///   across the request, so this holds by construction.
+    dst: *mut u8,
+    /// Length of the `dst` buffer in bytes.
+    dst_len: usize,
+    /// The worker driving the requests; `None` for an already-complete
+    /// request (size <= 1, openshmem fast path, or a sender-only role).
+    worker: Option<&'w Worker>,
+    /// Peers whose receives have not completed yet.
     remaining: usize,
 }
 
-impl OsURequest {
-    /// Test whether this non-blocking operation has completed.
-    /// Returns `true` if the operation is complete.
-    pub fn test(&mut self) -> bool {
-        // size<=1 barriers store a null worker; treat as already complete.
-        if self.worker.is_null() {
-            return self.remaining == 0;
+impl<'w> OsURequest<'w> {
+    /// An already-complete request (no in-flight work).
+    fn done() -> Self {
+        Self {
+            recv_reqs: Vec::new(),
+            send_reqs: Vec::new(),
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: None,
+            remaining: 0,
         }
+    }
 
-        // SAFETY: worker pointer is owned by the OsUContext that created this request
-        // and outlives OsURequest (documented at construction).
-        let worker = unsafe { &*self.worker };
+    /// Copy a completed receive payload into the caller's receive buffer.
+    fn deliver(dst: *mut u8, dst_len: usize, data: &[u8]) {
+        if dst.is_null() {
+            return;
+        }
+        let n = data.len().min(dst_len);
+        if n > 0 {
+            // SAFETY: `dst`/`dst_len` were captured from the `recvbuf` slice
+            // passed to the originating `i*` call, which outlives this
+            // request (see the field docs); `n` bytes are in-bounds.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, n) };
+        }
+    }
 
-        for req_opt in self.recv_reqs.iter_mut() {
-            if req_opt
-                .as_ref()
-                .is_some_and(|req| req.check_finished().unwrap_or(false))
-            {
-                req_opt.take();
-                self.remaining -= 1;
+    /// Test whether this non-blocking operation has completed.
+    ///
+    /// Drains whatever has finished (receives and sends), progresses the
+    /// worker once, and returns `true` when nothing is left in flight.
+    pub fn test(&mut self) -> bool {
+        let Some(worker) = self.worker else {
+            return self.remaining == 0;
+        };
+
+        // Drain sends that have completed (each hands its buffer back).
+        let mut still_in_flight = Vec::with_capacity(self.send_reqs.len());
+        for req in self.send_reqs.drain(..) {
+            match req.try_complete() {
+                Ok(_) => {} // completed; the payload buffer is released
+                Err(in_flight) => still_in_flight.push(in_flight),
+            }
+        }
+        self.send_reqs = still_in_flight;
+
+        // Drain receives that have completed.
+        let dst = self.dst;
+        let dst_len = self.dst_len;
+        for slot in self.recv_reqs.iter_mut() {
+            let Some(req) = slot.take() else {
+                continue;
+            };
+            match req.try_complete() {
+                Ok(outcome) => {
+                    self.remaining = self.remaining.saturating_sub(1);
+                    if let Ok((data, _info)) = outcome {
+                        Self::deliver(dst, dst_len, &data);
+                    }
+                }
+                Err(in_flight) => *slot = Some(in_flight),
             }
         }
 
         // Progress the worker
-        loop {
-            if !worker.progress() {
-                break;
-            }
-        }
+        worker.progress();
 
-        self.remaining == 0
+        self.remaining == 0 && self.send_reqs.is_empty()
     }
 
     /// Wait for this non-blocking operation to complete.
@@ -71,40 +133,58 @@ impl OsURequest {
     }
 }
 
+/// Post a tagged send, tracking the request when it does not finish inline.
+fn post_send<'w>(
+    ep: &ucx_sys::ep::Ep,
+    worker: &'w Worker,
+    send_reqs: &mut Vec<OwningRequest<'w, Vec<u8>>>,
+    data: Vec<u8>,
+    tag: u64,
+    param: &ucx_sys::RequestParam,
+    ctx: &str,
+) {
+    match ep.tag_send(worker, data, tag, param).expect(ctx) {
+        Completion::Immediate(_) => {}
+        Completion::Pending(req) => send_reqs.push(req),
+    }
+}
+
 impl OsUContext {
     /// Non-blocking barrier using UCX tag matching.
     ///
     /// Posts sends to all peers and receives from all peers,
     /// returning an `OsURequest` that can be tested/waited on.
-    pub fn ibarrier(&self) -> OsURequest {
+    pub fn ibarrier(&self) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
 
         const BARRIER_TAG: u64 = 0xBEEFCAFE;
         const TAG_MASK: u64 = u64::MAX;
 
         if size <= 1 {
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
-        let msg = [rank as u8];
-
         // Post sends to all peers
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
         for peer in 0..size {
             if peer != rank {
-                self.endpoint(peer)
-                    .tag_send(&msg, BARRIER_TAG, &tag_param)
-                    .expect("ibarrier send");
+                post_send(
+                    self.endpoint(peer),
+                    worker,
+                    &mut send_reqs,
+                    vec![rank as u8],
+                    BARRIER_TAG,
+                    &tag_param,
+                    "ibarrier send",
+                );
             }
         }
 
-        // Post receives from all peers
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
+        // Post receives from all peers (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
         let mut remaining = 0;
 
         for peer in 0..size {
@@ -113,25 +193,32 @@ impl OsUContext {
                 continue;
             }
 
-            let mut recv_buf = [0u8; 1];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, BARRIER_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; 1];
+            match worker
+                .tag_recv(recv_buf, BARRIER_TAG, TAG_MASK, &tag_param)
                 .expect("ibarrier recv")
-                .expect("ibarrier recv request");
-            recv_reqs.push(Some(req));
-            remaining += 1;
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
             remaining,
         }
     }
 
     /// Non-blocking allreduce (sum of u64 values).
-    pub fn iallreduce(&self, value: u64) -> OsURequest {
+    pub fn iallreduce(&self, value: u64) -> OsURequest<'_> {
+        #[cfg(feature = "openshmem")]
         if self.openshmem_initialized {
             // The OpenSHMEM request API borrows its mutable input.  Use the
             // blocking operation here rather than leaking a per-call buffer or
@@ -139,39 +226,39 @@ impl OsUContext {
             // request-owned scratch storage.
             let mut values = [value];
             if openshmem::coll::reduce(ucc::collective::UccReductionOp::Sum, &mut values).is_ok() {
-                return OsURequest {
-                    recv_reqs: Vec::new(),
-                    worker: std::ptr::null(),
-                    remaining: 0,
-                };
+                return OsURequest::done();
             }
         }
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
 
         const REDUCE_TAG: u64 = 0xDEADBEEF;
         const TAG_MASK: u64 = u64::MAX;
 
         if size <= 1 {
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         // Post sends
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
         for peer in 0..size {
             if peer != rank {
-                self.endpoint(peer)
-                    .tag_send(&value.to_le_bytes(), REDUCE_TAG, &tag_param)
-                    .expect("iallreduce send");
+                post_send(
+                    self.endpoint(peer),
+                    worker,
+                    &mut send_reqs,
+                    value.to_le_bytes().to_vec(),
+                    REDUCE_TAG,
+                    &tag_param,
+                    "iallreduce send",
+                );
             }
         }
 
-        // Post receives
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
+        // Post receives (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
         let mut remaining = 0;
 
         for peer in 0..size {
@@ -180,48 +267,48 @@ impl OsUContext {
                 continue;
             }
 
-            let mut recv_buf = [0u8; 8];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, REDUCE_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; 8];
+            match worker
+                .tag_recv(recv_buf, REDUCE_TAG, TAG_MASK, &tag_param)
                 .expect("iallreduce recv")
-                .expect("iallreduce recv request");
-            recv_reqs.push(Some(req));
-            remaining += 1;
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
             remaining,
         }
     }
 
     /// Non-blocking broadcast: root sends data to all other ranks.
-    pub fn ibcast(&self, sendbuf: &[u8], recvbuf: &mut [u8], root: usize) -> OsURequest {
+    pub fn ibcast(&self, sendbuf: &[u8], recvbuf: &mut [u8], root: usize) -> OsURequest<'_> {
+        #[cfg(feature = "openshmem")]
         if self.openshmem_initialized && sendbuf.len() == recvbuf.len() && !recvbuf.is_empty() {
             recvbuf.copy_from_slice(sendbuf);
             // The OpenSHMEM non-blocking request borrows recvbuf.  Complete the
             // operation synchronously so the request handle never needs to
             // extend that borrow or retain a self-referential buffer.
             if openshmem::coll::broadcast(root, recvbuf).is_ok() {
-                return OsURequest {
-                    recv_reqs: Vec::new(),
-                    worker: std::ptr::null(),
-                    remaining: 0,
-                };
+                return OsURequest::done();
             }
         }
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             recvbuf.copy_from_slice(sendbuf);
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -229,49 +316,69 @@ impl OsUContext {
         const TAG_MASK: u64 = u64::MAX;
 
         if rank == root {
+            let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
             for peer in 0..size {
                 if peer != rank {
-                    self.endpoint(peer)
-                        .tag_send(sendbuf, BCAST_TAG, &tag_param)
-                        .expect("ibcast send");
+                    post_send(
+                        self.endpoint(peer),
+                        worker,
+                        &mut send_reqs,
+                        sendbuf.to_vec(),
+                        BCAST_TAG,
+                        &tag_param,
+                        "ibcast send",
+                    );
                 }
             }
             recvbuf.copy_from_slice(sendbuf);
             OsURequest {
                 recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
+                send_reqs,
+                dst: std::ptr::null_mut(),
+                dst_len: 0,
+                worker: Some(worker),
                 remaining: 0,
             }
         } else {
-            let req = self
-                .worker()
-                .tag_recv(recvbuf, BCAST_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; recvbuf.len()];
+            match worker
+                .tag_recv(recv_buf, BCAST_TAG, TAG_MASK, &tag_param)
                 .expect("ibcast recv")
-                .expect("ibcast recv request");
-
-            let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
-            recv_reqs.push(Some(req));
-
-            OsURequest {
-                recv_reqs,
-                worker: &self.worker as *const _,
-                remaining: 1,
+            {
+                Completion::Pending(req) => {
+                    let dst_len = recvbuf.len();
+                    OsURequest {
+                        recv_reqs: vec![Some(req)],
+                        send_reqs: Vec::new(),
+                        dst: recvbuf.as_mut_ptr(),
+                        dst_len,
+                        worker: Some(worker),
+                        remaining: 1,
+                    }
+                }
+                Completion::Immediate((data, _info)) => {
+                    let n = data.len().min(recvbuf.len());
+                    recvbuf[..n].copy_from_slice(&data[..n]);
+                    OsURequest::done()
+                }
             }
         }
     }
 
     /// Non-blocking allgather: each rank sends, all receive from all.
-    pub fn iallgather(&self, sendbuf: &[u8], recvbuf: &mut [u8], msg_size: usize) -> OsURequest {
+    pub fn iallgather(
+        &self,
+        sendbuf: &[u8],
+        recvbuf: &mut [u8],
+        msg_size: usize,
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             recvbuf[..msg_size].copy_from_slice(sendbuf);
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -282,16 +389,23 @@ impl OsUContext {
         recvbuf[my_offset..my_offset + msg_size].copy_from_slice(sendbuf);
 
         // Post sends
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
         for peer in 0..size {
             if peer != rank {
-                self.endpoint(peer)
-                    .tag_send(sendbuf, ALLGATHER_TAG, &tag_param)
-                    .expect("iallgather send");
+                post_send(
+                    self.endpoint(peer),
+                    worker,
+                    &mut send_reqs,
+                    sendbuf.to_vec(),
+                    ALLGATHER_TAG,
+                    &tag_param,
+                    "iallgather send",
+                );
             }
         }
 
-        // Post receives
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
+        // Post receives (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
         let mut remaining = 0;
 
         for peer in 0..size {
@@ -300,19 +414,25 @@ impl OsUContext {
                 continue;
             }
 
-            let mut recv_buf = vec![0u8; msg_size];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, ALLGATHER_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; msg_size];
+            match worker
+                .tag_recv(recv_buf, ALLGATHER_TAG, TAG_MASK, &tag_param)
                 .expect("iallgather recv")
-                .expect("iallgather recv request");
-            recv_reqs.push(Some(req));
-            remaining += 1;
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
             remaining,
         }
     }
@@ -325,17 +445,14 @@ impl OsUContext {
         recvbuf: &mut [u8],
         _root: usize,
         msg_size: usize,
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             recvbuf.copy_from_slice(sendbuf);
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -343,16 +460,23 @@ impl OsUContext {
         const TAG_MASK: u64 = u64::MAX;
 
         // Post sends
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
         for peer in 0..size {
             if peer != rank {
-                self.endpoint(peer)
-                    .tag_send(sendbuf, REDUCE_TAG, &tag_param)
-                    .expect("ireduce send");
+                post_send(
+                    self.endpoint(peer),
+                    worker,
+                    &mut send_reqs,
+                    sendbuf.to_vec(),
+                    REDUCE_TAG,
+                    &tag_param,
+                    "ireduce send",
+                );
             }
         }
 
-        // Post receives
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
+        // Post receives (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
         let mut remaining = 0;
 
         for peer in 0..size {
@@ -361,19 +485,25 @@ impl OsUContext {
                 continue;
             }
 
-            let mut recv_buf = vec![0u8; msg_size];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, REDUCE_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; msg_size];
+            match worker
+                .tag_recv(recv_buf, REDUCE_TAG, TAG_MASK, &tag_param)
                 .expect("ireduce recv")
-                .expect("ireduce recv request");
-            recv_reqs.push(Some(req));
-            remaining += 1;
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
             remaining,
         }
     }
@@ -386,20 +516,17 @@ impl OsUContext {
         recvbuf: &mut [u8],
         msg_size: usize,
         root: usize,
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             if !sendbuf.is_empty() && !recvbuf.is_empty() {
                 let copy_len = msg_size.min(sendbuf.len()).min(recvbuf.len());
                 recvbuf[..copy_len].copy_from_slice(&sendbuf[..copy_len]);
             }
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -412,39 +539,54 @@ impl OsUContext {
                 recvbuf[..msg_size].copy_from_slice(&sendbuf[my_offset..my_offset + msg_size]);
             }
 
+            let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
             for peer in 0..size {
                 if peer != rank {
                     let peer_offset = peer * msg_size;
                     if peer_offset + msg_size <= sendbuf.len() {
-                        self.endpoint(peer)
-                            .tag_send(
-                                &sendbuf[peer_offset..peer_offset + msg_size],
-                                SCATTER_TAG,
-                                &tag_param,
-                            )
-                            .expect("iscatter send");
+                        post_send(
+                            self.endpoint(peer),
+                            worker,
+                            &mut send_reqs,
+                            sendbuf[peer_offset..peer_offset + msg_size].to_vec(),
+                            SCATTER_TAG,
+                            &tag_param,
+                            "iscatter send",
+                        );
                     }
                 }
             }
 
             OsURequest {
                 recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
+                send_reqs,
+                dst: std::ptr::null_mut(),
+                dst_len: 0,
+                worker: Some(worker),
                 remaining: 0,
             }
         } else {
-            let req = self
-                .worker()
-                .tag_recv(recvbuf, SCATTER_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; recvbuf.len()];
+            match worker
+                .tag_recv(recv_buf, SCATTER_TAG, TAG_MASK, &tag_param)
                 .expect("iscatter recv")
-                .expect("iscatter recv request");
-
-            let recv_reqs: Vec<Option<ucx_sys::Request>> = vec![Some(req)];
-
-            OsURequest {
-                recv_reqs,
-                worker: &self.worker as *const _,
-                remaining: 1,
+            {
+                Completion::Pending(req) => {
+                    let dst_len = recvbuf.len();
+                    OsURequest {
+                        recv_reqs: vec![Some(req)],
+                        send_reqs: Vec::new(),
+                        dst: recvbuf.as_mut_ptr(),
+                        dst_len,
+                        worker: Some(worker),
+                        remaining: 1,
+                    }
+                }
+                Completion::Immediate((data, _info)) => {
+                    let n = data.len().min(recvbuf.len());
+                    recvbuf[..n].copy_from_slice(&data[..n]);
+                    OsURequest::done()
+                }
             }
         }
     }
@@ -457,19 +599,16 @@ impl OsUContext {
         recvbuf: &mut [u8],
         msg_size: usize,
         root: usize,
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             if !sendbuf.is_empty() && !recvbuf.is_empty() {
                 recvbuf[..sendbuf.len()].copy_from_slice(sendbuf);
             }
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -477,13 +616,23 @@ impl OsUContext {
         const TAG_MASK: u64 = u64::MAX;
 
         if rank != root {
-            self.endpoint(root)
-                .tag_send(sendbuf, GATHER_TAG, &tag_param)
-                .expect("igather send");
+            let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::new();
+            post_send(
+                self.endpoint(root),
+                worker,
+                &mut send_reqs,
+                sendbuf.to_vec(),
+                GATHER_TAG,
+                &tag_param,
+                "igather send",
+            );
 
             OsURequest {
                 recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
+                send_reqs,
+                dst: std::ptr::null_mut(),
+                dst_len: 0,
+                worker: Some(worker),
                 remaining: 0,
             }
         } else {
@@ -492,7 +641,7 @@ impl OsUContext {
                 recvbuf[my_offset..my_offset + msg_size].copy_from_slice(sendbuf);
             }
 
-            let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
+            let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
             let mut remaining = 0;
 
             for peer in 0..size {
@@ -501,19 +650,25 @@ impl OsUContext {
                     continue;
                 }
 
-                let mut recv_buf = vec![0u8; msg_size];
-                let req = self
-                    .worker()
-                    .tag_recv(&mut recv_buf, GATHER_TAG, TAG_MASK, &tag_param)
+                let recv_buf = vec![0u8; msg_size];
+                match worker
+                    .tag_recv(recv_buf, GATHER_TAG, TAG_MASK, &tag_param)
                     .expect("igather recv")
-                    .expect("igather recv request");
-                recv_reqs.push(Some(req));
-                remaining += 1;
+                {
+                    Completion::Pending(req) => {
+                        recv_reqs.push(Some(req));
+                        remaining += 1;
+                    }
+                    Completion::Immediate(_) => recv_reqs.push(None),
+                }
             }
 
             OsURequest {
                 recv_reqs,
-                worker: &self.worker as *const _,
+                send_reqs: Vec::new(),
+                dst: std::ptr::null_mut(),
+                dst_len: 0,
+                worker: Some(worker),
                 remaining,
             }
         }
@@ -521,17 +676,14 @@ impl OsUContext {
 
     /// Non-blocking alltoall.
     /// TODO(openshmem): alltoall is not exposed by the current coll API.
-    pub fn ialltoall(&self, sendbuf: &[u8], recvbuf: &mut [u8], msg_size: usize) -> OsURequest {
+    pub fn ialltoall(&self, sendbuf: &[u8], recvbuf: &mut [u8], msg_size: usize) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             recvbuf.copy_from_slice(sendbuf);
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -539,17 +691,24 @@ impl OsUContext {
         const TAG_MASK: u64 = u64::MAX;
 
         // Post sends
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
         for peer in 0..size {
             if peer != rank {
                 let piece = &sendbuf[peer * msg_size..(peer + 1) * msg_size];
-                self.endpoint(peer)
-                    .tag_send(piece, ALLTOALL_TAG, &tag_param)
-                    .expect("ialltoall send");
+                post_send(
+                    self.endpoint(peer),
+                    worker,
+                    &mut send_reqs,
+                    piece.to_vec(),
+                    ALLTOALL_TAG,
+                    &tag_param,
+                    "ialltoall send",
+                );
             }
         }
 
-        // Post receives
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
+        // Post receives (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
         let mut remaining = 0;
 
         for peer in 0..size {
@@ -561,19 +720,25 @@ impl OsUContext {
                 continue;
             }
 
-            let mut recv_buf = vec![0u8; msg_size];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, ALLTOALL_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; msg_size];
+            match worker
+                .tag_recv(recv_buf, ALLTOALL_TAG, TAG_MASK, &tag_param)
                 .expect("ialltoall recv")
-                .expect("ialltoall recv request");
-            recv_reqs.push(Some(req));
-            remaining += 1;
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
             remaining,
         }
     }
@@ -586,9 +751,10 @@ impl OsUContext {
         recvbuf: &mut [u8],
         counts: &[usize],
         displs: &[usize],
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             if !sendbuf.is_empty() && !recvbuf.is_empty() {
@@ -599,11 +765,7 @@ impl OsUContext {
                     .min(recvbuf.len().saturating_sub(offset));
                 recvbuf[offset..offset + copy_len].copy_from_slice(&sendbuf[..copy_len]);
             }
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -617,16 +779,23 @@ impl OsUContext {
         }
 
         // Post sends to all peers
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
         for peer in 0..size {
             if peer != rank {
-                self.endpoint(peer)
-                    .tag_send(sendbuf, ALLGATHERV_TAG, &tag_param)
-                    .expect("iallgatherv send");
+                post_send(
+                    self.endpoint(peer),
+                    worker,
+                    &mut send_reqs,
+                    sendbuf.to_vec(),
+                    ALLGATHERV_TAG,
+                    &tag_param,
+                    "iallgatherv send",
+                );
             }
         }
 
-        // Post receives from all peers
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
+        // Post receives from all peers (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
         let mut remaining = 0;
 
         for peer in 0..size {
@@ -636,19 +805,25 @@ impl OsUContext {
             }
 
             let len = counts[peer];
-            let mut recv_buf = vec![0u8; len];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, ALLGATHERV_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; len];
+            match worker
+                .tag_recv(recv_buf, ALLGATHERV_TAG, TAG_MASK, &tag_param)
                 .expect("iallgatherv recv")
-                .expect("iallgatherv recv request");
-            recv_reqs.push(Some(req));
-            remaining += 1;
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
             remaining,
         }
     }
@@ -662,9 +837,10 @@ impl OsUContext {
         root: usize,
         recv_count: usize,
         send_count: usize,
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             if !sendbuf.is_empty() && !recvbuf.is_empty() {
@@ -677,11 +853,7 @@ impl OsUContext {
                     recvbuf[offset..offset + len].copy_from_slice(&sendbuf[..len]);
                 }
             }
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -689,13 +861,23 @@ impl OsUContext {
         const TAG_MASK: u64 = u64::MAX;
 
         if rank != root {
-            self.endpoint(root)
-                .tag_send(sendbuf, GATHERV_TAG, &tag_param)
-                .expect("igatherv send");
+            let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::new();
+            post_send(
+                self.endpoint(root),
+                worker,
+                &mut send_reqs,
+                sendbuf.to_vec(),
+                GATHERV_TAG,
+                &tag_param,
+                "igatherv send",
+            );
 
             OsURequest {
                 recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
+                send_reqs,
+                dst: std::ptr::null_mut(),
+                dst_len: 0,
+                worker: Some(worker),
                 remaining: 0,
             }
         } else {
@@ -704,7 +886,7 @@ impl OsUContext {
                 recvbuf[my_displ..my_displ + send_count].copy_from_slice(sendbuf);
             }
 
-            let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
+            let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
             let mut remaining = 0;
 
             for peer in 0..size {
@@ -713,19 +895,25 @@ impl OsUContext {
                     continue;
                 }
 
-                let mut recv_buf = vec![0u8; recv_count];
-                let req = self
-                    .worker()
-                    .tag_recv(&mut recv_buf, GATHERV_TAG, TAG_MASK, &tag_param)
+                let recv_buf = vec![0u8; recv_count];
+                match worker
+                    .tag_recv(recv_buf, GATHERV_TAG, TAG_MASK, &tag_param)
                     .expect("igatherv recv")
-                    .expect("igatherv recv request");
-                recv_reqs.push(Some(req));
-                remaining += 1;
+                {
+                    Completion::Pending(req) => {
+                        recv_reqs.push(Some(req));
+                        remaining += 1;
+                    }
+                    Completion::Immediate(_) => recv_reqs.push(None),
+                }
             }
 
             OsURequest {
                 recv_reqs,
-                worker: &self.worker as *const _,
+                send_reqs: Vec::new(),
+                dst: std::ptr::null_mut(),
+                dst_len: 0,
+                worker: Some(worker),
                 remaining,
             }
         }
@@ -740,9 +928,10 @@ impl OsUContext {
         counts: &[usize],
         displs: &[usize],
         root: usize,
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             if !sendbuf.is_empty() && !recvbuf.is_empty() {
@@ -753,11 +942,7 @@ impl OsUContext {
                     .min(recvbuf.len());
                 recvbuf[..copy_len].copy_from_slice(&sendbuf[offset..offset + copy_len]);
             }
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -771,38 +956,56 @@ impl OsUContext {
                 recvbuf[..my_len].copy_from_slice(&sendbuf[my_offset..my_offset + my_len]);
             }
 
+            let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
             for peer in 0..size {
                 if peer != rank {
                     let offset = displs[peer];
                     let len = counts[peer];
                     if offset + len <= sendbuf.len() {
-                        self.endpoint(peer)
-                            .tag_send(&sendbuf[offset..offset + len], SCATTERV_TAG, &tag_param)
-                            .expect("iscatterv send");
+                        post_send(
+                            self.endpoint(peer),
+                            worker,
+                            &mut send_reqs,
+                            sendbuf[offset..offset + len].to_vec(),
+                            SCATTERV_TAG,
+                            &tag_param,
+                            "iscatterv send",
+                        );
                     }
                 }
             }
 
             OsURequest {
                 recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
+                send_reqs,
+                dst: std::ptr::null_mut(),
+                dst_len: 0,
+                worker: Some(worker),
                 remaining: 0,
             }
         } else {
             let len = counts[rank];
-            let mut recv_buf = vec![0u8; len];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, SCATTERV_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; len];
+            match worker
+                .tag_recv(recv_buf, SCATTERV_TAG, TAG_MASK, &tag_param)
                 .expect("iscatterv recv")
-                .expect("iscatterv recv request");
-
-            let recv_reqs: Vec<Option<ucx_sys::Request>> = vec![Some(req)];
-
-            OsURequest {
-                recv_reqs,
-                worker: &self.worker as *const _,
-                remaining: 1,
+            {
+                Completion::Pending(req) => {
+                    let dst_len = recvbuf.len();
+                    OsURequest {
+                        recv_reqs: vec![Some(req)],
+                        send_reqs: Vec::new(),
+                        dst: recvbuf.as_mut_ptr(),
+                        dst_len,
+                        worker: Some(worker),
+                        remaining: 1,
+                    }
+                }
+                Completion::Immediate((data, _info)) => {
+                    let n = data.len().min(recvbuf.len());
+                    recvbuf[..n].copy_from_slice(&data[..n]);
+                    OsURequest::done()
+                }
             }
         }
     }
@@ -817,9 +1020,10 @@ impl OsUContext {
         recv_counts: &[usize],
         send_displs: &[usize],
         recv_displs: &[usize],
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             for p in 0..size {
@@ -831,11 +1035,7 @@ impl OsUContext {
                         .copy_from_slice(&sendbuf[src_off..src_off + len]);
                 }
             }
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -843,20 +1043,27 @@ impl OsUContext {
         const TAG_MASK: u64 = u64::MAX;
 
         // Post sends to all peers
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
         for peer in 0..size {
             if peer != rank {
                 let src_off = send_displs[peer];
                 let len = send_counts[peer];
                 if src_off + len <= sendbuf.len() {
-                    self.endpoint(peer)
-                        .tag_send(&sendbuf[src_off..src_off + len], ALLTOALLV_TAG, &tag_param)
-                        .expect("ialltoallv send");
+                    post_send(
+                        self.endpoint(peer),
+                        worker,
+                        &mut send_reqs,
+                        sendbuf[src_off..src_off + len].to_vec(),
+                        ALLTOALLV_TAG,
+                        &tag_param,
+                        "ialltoallv send",
+                    );
                 }
             }
         }
 
-        // Post receives from all peers
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
+        // Post receives from all peers (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
         let mut remaining = 0;
 
         for peer in 0..size {
@@ -873,19 +1080,25 @@ impl OsUContext {
             }
 
             let len = recv_counts[peer];
-            let mut recv_buf = vec![0u8; len];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, ALLTOALLV_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; len];
+            match worker
+                .tag_recv(recv_buf, ALLTOALLV_TAG, TAG_MASK, &tag_param)
                 .expect("ialltoallv recv")
-                .expect("ialltoallv recv request");
-            recv_reqs.push(Some(req));
-            remaining += 1;
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
             remaining,
         }
     }
@@ -901,7 +1114,7 @@ impl OsUContext {
         recv_counts: &[usize],
         send_displs: &[usize],
         recv_displs: &[usize],
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         self.ialltoallv(
             sendbuf,
             recvbuf,
@@ -919,20 +1132,17 @@ impl OsUContext {
         sendbuf: &[u8],
         recvbuf: &mut [u8],
         recvcounts: &[usize],
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             if !sendbuf.is_empty() && !recvbuf.is_empty() {
                 let len = recvcounts[rank].min(sendbuf.len()).min(recvbuf.len());
                 recvbuf[..len].copy_from_slice(&sendbuf[..len]);
             }
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         // Build displs from recvcounts
@@ -949,16 +1159,23 @@ impl OsUContext {
         const TAG_MASK: u64 = u64::MAX;
 
         // Post sends to all peers
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
         for peer in 0..size {
             if peer != rank {
-                self.endpoint(peer)
-                    .tag_send(sendbuf, REDUCESCATTER_TAG, &tag_param)
-                    .expect("ireduce_scatter send");
+                post_send(
+                    self.endpoint(peer),
+                    worker,
+                    &mut send_reqs,
+                    sendbuf.to_vec(),
+                    REDUCESCATTER_TAG,
+                    &tag_param,
+                    "ireduce_scatter send",
+                );
             }
         }
 
-        // Post receives from all peers
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
+        // Post receives from all peers (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
         let mut remaining = 0;
 
         for peer in 0..size {
@@ -967,19 +1184,25 @@ impl OsUContext {
                 continue;
             }
 
-            let mut recv_buf = vec![0u8; total];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, REDUCESCATTER_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; total];
+            match worker
+                .tag_recv(recv_buf, REDUCESCATTER_TAG, TAG_MASK, &tag_param)
                 .expect("ireduce_scatter recv")
-                .expect("ireduce_scatter recv request");
-            recv_reqs.push(Some(req));
-            remaining += 1;
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
             remaining,
         }
     }
@@ -991,20 +1214,17 @@ impl OsUContext {
         sendbuf: &[u8],
         recvbuf: &mut [u8],
         elemcount: usize,
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             let len = elemcount.min(sendbuf.len()).min(recvbuf.len());
             if len > 0 {
                 recvbuf[..len].copy_from_slice(&sendbuf[..len]);
             }
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -1012,16 +1232,23 @@ impl OsUContext {
         const TAG_MASK: u64 = u64::MAX;
 
         // Post sends to all peers
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(size);
         for peer in 0..size {
             if peer != rank {
-                self.endpoint(peer)
-                    .tag_send(sendbuf, REDUCE_SCATTER_BLOCK_TAG, &tag_param)
-                    .expect("ireduce_scatter_block send");
+                post_send(
+                    self.endpoint(peer),
+                    worker,
+                    &mut send_reqs,
+                    sendbuf.to_vec(),
+                    REDUCE_SCATTER_BLOCK_TAG,
+                    &tag_param,
+                    "ireduce_scatter_block send",
+                );
             }
         }
 
-        // Post receives from all peers
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(size);
+        // Post receives from all peers (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
         let mut remaining = 0;
 
         for peer in 0..size {
@@ -1030,24 +1257,25 @@ impl OsUContext {
                 continue;
             }
 
-            let mut recv_buf = vec![0u8; elemcount];
-            let req = self
-                .worker()
-                .tag_recv(
-                    &mut recv_buf,
-                    REDUCE_SCATTER_BLOCK_TAG,
-                    TAG_MASK,
-                    &tag_param,
-                )
+            let recv_buf = vec![0u8; elemcount];
+            match worker
+                .tag_recv(recv_buf, REDUCE_SCATTER_BLOCK_TAG, TAG_MASK, &tag_param)
                 .expect("ireduce_scatter_block recv")
-                .expect("ireduce_scatter_block recv request");
-            recv_reqs.push(Some(req));
-            remaining += 1;
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
             remaining,
         }
     }
@@ -1076,18 +1304,15 @@ impl OsUContext {
         sendbuf: &[u8],
         recvbuf: &mut [u8],
         msg_size: usize,
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             let copy_len = msg_size.min(sendbuf.len()).min(recvbuf.len());
             recvbuf[..copy_len].copy_from_slice(&sendbuf[..copy_len]);
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -1105,32 +1330,44 @@ impl OsUContext {
         }
 
         // Post sends to destinations
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(num_neighbors);
         for &dst in &destinations {
-            self.endpoint(dst)
-                .tag_send(
-                    &sendbuf[..msg_size.min(sendbuf.len())],
-                    NHBR_ALLGATHER_TAG,
-                    &tag_param,
-                )
-                .expect("ineighbor_allgather send");
+            post_send(
+                self.endpoint(dst),
+                worker,
+                &mut send_reqs,
+                sendbuf[..msg_size.min(sendbuf.len())].to_vec(),
+                NHBR_ALLGATHER_TAG,
+                &tag_param,
+                "ineighbor_allgather send",
+            );
         }
 
-        // Post receives from sources
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(num_neighbors);
+        // Post receives from sources (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> =
+            Vec::with_capacity(num_neighbors);
+        let mut remaining = 0;
         for &_src in &sources {
-            let mut recv_buf = vec![0u8; msg_size];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, NHBR_ALLGATHER_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; msg_size];
+            match worker
+                .tag_recv(recv_buf, NHBR_ALLGATHER_TAG, TAG_MASK, &tag_param)
                 .expect("ineighbor_allgather recv")
-                .expect("ineighbor_allgather recv request");
-            recv_reqs.push(Some(req));
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
-            remaining: num_neighbors,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
+            remaining,
         }
     }
 
@@ -1142,9 +1379,10 @@ impl OsUContext {
         recvbuf: &mut [u8],
         counts: &[usize],
         displs: &[usize],
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             let offset = displs.get(rank).copied().unwrap_or(0);
@@ -1155,11 +1393,7 @@ impl OsUContext {
             if copy_len > 0 {
                 recvbuf[offset..offset + copy_len].copy_from_slice(&sendbuf[..copy_len]);
             }
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -1178,34 +1412,46 @@ impl OsUContext {
         }
 
         // Post sends to destinations
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(num_neighbors);
         for &dst in &destinations {
             let len = counts.get(rank).copied().unwrap_or(0);
-            self.endpoint(dst)
-                .tag_send(
-                    &sendbuf[..len.min(sendbuf.len())],
-                    NHBR_ALLGATHERV_TAG,
-                    &tag_param,
-                )
-                .expect("ineighbor_allgatherv send");
+            post_send(
+                self.endpoint(dst),
+                worker,
+                &mut send_reqs,
+                sendbuf[..len.min(sendbuf.len())].to_vec(),
+                NHBR_ALLGATHERV_TAG,
+                &tag_param,
+                "ineighbor_allgatherv send",
+            );
         }
 
-        // Post receives from sources
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(num_neighbors);
+        // Post receives from sources (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> =
+            Vec::with_capacity(num_neighbors);
+        let mut remaining = 0;
         for &src in &sources {
             let len = counts.get(src).copied().unwrap_or(0);
-            let mut recv_buf = vec![0u8; len];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, NHBR_ALLGATHERV_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; len];
+            match worker
+                .tag_recv(recv_buf, NHBR_ALLGATHERV_TAG, TAG_MASK, &tag_param)
                 .expect("ineighbor_allgatherv recv")
-                .expect("ineighbor_allgatherv recv request");
-            recv_reqs.push(Some(req));
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
-            remaining: num_neighbors,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
+            remaining,
         }
     }
 
@@ -1216,18 +1462,15 @@ impl OsUContext {
         sendbuf: &[u8],
         recvbuf: &mut [u8],
         msg_size: usize,
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let _rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             let copy_len = msg_size.min(sendbuf.len()).min(recvbuf.len());
             recvbuf[..copy_len].copy_from_slice(&sendbuf[..copy_len]);
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -1238,32 +1481,48 @@ impl OsUContext {
         let num_neighbors = sources.len();
 
         // Post sends to destinations
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(num_neighbors);
         for &dst in &destinations {
             let offset = dst * msg_size;
             let end = (offset + msg_size).min(sendbuf.len());
             if offset < sendbuf.len() {
-                self.endpoint(dst)
-                    .tag_send(&sendbuf[offset..end], NHBR_ALLTOALL_TAG, &tag_param)
-                    .expect("ineighbor_alltoall send");
+                post_send(
+                    self.endpoint(dst),
+                    worker,
+                    &mut send_reqs,
+                    sendbuf[offset..end].to_vec(),
+                    NHBR_ALLTOALL_TAG,
+                    &tag_param,
+                    "ineighbor_alltoall send",
+                );
             }
         }
 
-        // Post receives from sources
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(num_neighbors);
+        // Post receives from sources (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> =
+            Vec::with_capacity(num_neighbors);
+        let mut remaining = 0;
         for &_src in &sources {
-            let mut recv_buf = vec![0u8; msg_size];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, NHBR_ALLTOALL_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; msg_size];
+            match worker
+                .tag_recv(recv_buf, NHBR_ALLTOALL_TAG, TAG_MASK, &tag_param)
                 .expect("ineighbor_alltoall recv")
-                .expect("ineighbor_alltoall recv request");
-            recv_reqs.push(Some(req));
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
-            remaining: num_neighbors,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
+            remaining,
         }
     }
 
@@ -1277,9 +1536,10 @@ impl OsUContext {
         recv_counts: &[usize],
         send_displs: &[usize],
         recv_displs: &[usize],
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         let _rank = self.rank;
         let size = self.size;
+        let worker = &self.worker;
 
         if size <= 1 {
             for p in 0..size {
@@ -1294,11 +1554,7 @@ impl OsUContext {
                         .copy_from_slice(&sendbuf[src_off..src_off + copy]);
                 }
             }
-            return OsURequest {
-                recv_reqs: Vec::new(),
-                worker: std::ptr::null(),
-                remaining: 0,
-            };
+            return OsURequest::done();
         }
 
         let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -1309,34 +1565,50 @@ impl OsUContext {
         let num_neighbors = sources.len();
 
         // Post sends to destinations
+        let mut send_reqs: Vec<OwningRequest<'_, Vec<u8>>> = Vec::with_capacity(num_neighbors);
         for &dst in &destinations {
             let src_off = send_displs.get(dst).copied().unwrap_or(0);
             let len = send_counts.get(dst).copied().unwrap_or(0);
             let end = (src_off + len).min(sendbuf.len());
             if src_off < sendbuf.len() {
-                self.endpoint(dst)
-                    .tag_send(&sendbuf[src_off..end], NHBR_ALLTOALLV_TAG, &tag_param)
-                    .expect("ineighbor_alltoallv send");
+                post_send(
+                    self.endpoint(dst),
+                    worker,
+                    &mut send_reqs,
+                    sendbuf[src_off..end].to_vec(),
+                    NHBR_ALLTOALLV_TAG,
+                    &tag_param,
+                    "ineighbor_alltoallv send",
+                );
             }
         }
 
-        // Post receives from sources
-        let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::with_capacity(num_neighbors);
+        // Post receives from sources (each request owns its buffer)
+        let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> =
+            Vec::with_capacity(num_neighbors);
+        let mut remaining = 0;
         for &src in &sources {
             let len = recv_counts.get(src).copied().unwrap_or(0);
-            let mut recv_buf = vec![0u8; len];
-            let req = self
-                .worker()
-                .tag_recv(&mut recv_buf, NHBR_ALLTOALLV_TAG, TAG_MASK, &tag_param)
+            let recv_buf = vec![0u8; len];
+            match worker
+                .tag_recv(recv_buf, NHBR_ALLTOALLV_TAG, TAG_MASK, &tag_param)
                 .expect("ineighbor_alltoallv recv")
-                .expect("ineighbor_alltoallv recv request");
-            recv_reqs.push(Some(req));
+            {
+                Completion::Pending(req) => {
+                    recv_reqs.push(Some(req));
+                    remaining += 1;
+                }
+                Completion::Immediate(_) => recv_reqs.push(None),
+            }
         }
 
         OsURequest {
             recv_reqs,
-            worker: &self.worker as *const _,
-            remaining: num_neighbors,
+            send_reqs,
+            dst: std::ptr::null_mut(),
+            dst_len: 0,
+            worker: Some(worker),
+            remaining,
         }
     }
 
@@ -1351,7 +1623,7 @@ impl OsUContext {
         recv_counts: &[usize],
         send_displs: &[usize],
         recv_displs: &[usize],
-    ) -> OsURequest {
+    ) -> OsURequest<'_> {
         self.ineighbor_alltoallv(
             sendbuf,
             recvbuf,

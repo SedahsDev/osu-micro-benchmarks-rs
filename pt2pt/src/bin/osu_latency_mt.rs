@@ -20,7 +20,7 @@
 
 use osu_common::cli::{CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::OsUContext;
+use osu_common::runtime::{OsUContext, recv_blocking, send_blocking};
 use osu_common::timing::{TimingResult, Wtime};
 use std::io::{self, Write};
 use std::process;
@@ -108,24 +108,14 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             let start = if timed { Some(Wtime::new()) } else { None };
 
             if rank == 0 {
-                ep.tag_send(&buf, TAG, &tag_param).expect("tag_send");
-                ctx.progress();
-                let recv_req = worker
-                    .tag_recv(&mut buf, TAG, TAG_MASK, &tag_param)
-                    .expect("tag_recv")
-                    .expect("recv request");
-                while !recv_req.check_finished().unwrap_or(false) {
-                    ctx.progress();
-                }
+                buf = send_blocking(ep, worker, buf, TAG, &tag_param).expect("tag_send");
+                let (data, _info) =
+                    recv_blocking(worker, buf, TAG, TAG_MASK, &tag_param).expect("tag_recv");
+                buf = data;
             } else {
-                let recv_req = worker
-                    .tag_recv(&mut buf, TAG, TAG_MASK, &tag_param)
-                    .expect("tag_recv")
-                    .expect("recv request");
-                while !recv_req.check_finished().unwrap_or(false) {
-                    ctx.progress();
-                }
-                ep.tag_send(&buf, TAG, &tag_param).expect("tag_send");
+                let (data, _info) =
+                    recv_blocking(worker, buf, TAG, TAG_MASK, &tag_param).expect("tag_recv");
+                buf = send_blocking(ep, worker, data, TAG, &tag_param).expect("tag_send");
             }
 
             if let Some(s) = start {

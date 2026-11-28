@@ -107,29 +107,52 @@ fn allreduce_ucx_fallback(ctx: &OsUContext, sendbuf: &[u8], recvbuf: &mut [u8], 
     let my_offset = rank * msg_size;
     gathered[my_offset..my_offset + msg_size].copy_from_slice(sendbuf);
 
-    // Send our data to all peers
+    let worker = ctx.worker();
+
+    // Post every recv before any send: above the rendezvous threshold a
+    // blocking send cannot finish until the peer posts its matching recv,
+    // so a send-first order deadlocks symmetric collectives.
+    let mut recv_reqs: Vec<Option<ucx_sys::TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
     for peer in 0..size {
-        if peer != rank {
-            ctx.endpoint(peer)
-                .tag_send(sendbuf, ALLREDUCE_TAG, &tag_param)
-                .expect("allreduce latency send");
+        if peer == rank {
+            recv_reqs.push(None);
+            continue;
+        }
+        let buf = vec![0u8; msg_size];
+        match worker.tag_recv(buf, ALLREDUCE_TAG, TAG_MASK, &tag_param) {
+            Ok(ucx_sys::Completion::Pending(req)) => recv_reqs.push(Some(req)),
+            Ok(ucx_sys::Completion::Immediate((data, _info))) => {
+                let peer_offset = peer * msg_size;
+                gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
+                recv_reqs.push(None);
+            }
+            Err(_) => recv_reqs.push(None),
         }
     }
 
-    // Receive from all peers
-    let mut recv_buf = vec![0u8; msg_size];
+    // Send our data to all peers
     for peer in 0..size {
         if peer != rank {
-            let req = ctx
-                .worker()
-                .tag_recv(&mut recv_buf, ALLREDUCE_TAG, TAG_MASK, &tag_param)
-                .expect("allreduce latency recv")
-                .expect("allreduce latency recv request");
-            while !req.check_finished().unwrap_or(false) {
-                ctx.progress();
-            }
+            osu_common::runtime::send_blocking(
+                ctx.endpoint(peer),
+                worker,
+                sendbuf.to_vec(),
+                ALLREDUCE_TAG,
+                &tag_param,
+            )
+            .expect("allreduce latency send");
+        }
+    }
+
+    // Wait for the posted recvs and copy into place
+    for (peer, slot) in recv_reqs.iter_mut().enumerate() {
+        if peer == rank {
+            continue;
+        }
+        if let Some(req) = slot.take() {
+            let (data, _info) = osu_common::runtime::recv_wait(worker, req);
             let peer_offset = peer * msg_size;
-            gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&recv_buf);
+            gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
         }
     }
 

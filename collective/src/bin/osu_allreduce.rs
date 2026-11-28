@@ -85,21 +85,42 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
 /// Perform a blocking allreduce using UCC if available, otherwise UCX fallback.
 fn allreduce_blocking(ctx: &OsUContext, sendbuf: &mut [u8], recvbuf: &mut [u8], msg_size: usize) {
+    #[cfg(feature = "openshmem")]
     if ctx.openshmem_allreduce(sendbuf, recvbuf) {
         return;
     }
     if let Some(team) = ctx.ucc_team() {
-        // Use UCC allreduce with CHAR datatype
-        let req = match team.allreduce(sendbuf, DataType::Uchar, ReductionOp::Sum) {
-            Ok(req) => req,
-            Err(_) => {
-                // UCC failed, fall back to UCX
-                allreduce_ucx_fallback(ctx, sendbuf, recvbuf, msg_size);
-                return;
+        // Use UCC allreduce with CHAR datatype. The request borrows both the
+        // team and `sendbuf` until it is finalized, so confine the
+        // collective — and its mutable borrow of `sendbuf` — to an inner
+        // scope before reading the in-place result back out.
+        let mut ucc_done = false;
+        {
+            if let Ok(req) = team.allreduce(sendbuf, DataType::Uchar, ReductionOp::Sum) {
+                // Drive the UCC context itself, not just the UCX worker:
+                // without ucc_context_progress a successfully posted
+                // collective stays INPROGRESS forever. A test() error
+                // breaks out to the UCX fallback instead of spinning on
+                // the failed collective.
+                loop {
+                    match req.test() {
+                        Ok(true) => {
+                            ucc_done = true;
+                            break;
+                        }
+                        Ok(false) => {
+                            team.progress();
+                            ctx.progress();
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
-        };
-        while !req.test().unwrap_or(false) {
-            ctx.progress();
+        }
+        if !ucc_done {
+            // UCC failed, fall back to UCX
+            allreduce_ucx_fallback(ctx, sendbuf, recvbuf, msg_size);
+            return;
         }
         // UCC allreduce writes to the same buffer (in-place), copy to recvbuf
         recvbuf.copy_from_slice(sendbuf);
@@ -130,29 +151,52 @@ fn allreduce_ucx_fallback(ctx: &OsUContext, sendbuf: &[u8], recvbuf: &mut [u8], 
     let my_offset = rank * msg_size;
     gathered[my_offset..my_offset + msg_size].copy_from_slice(sendbuf);
 
-    // Send our data to all peers
+    let worker = ctx.worker();
+
+    // Post every recv before any send: above the rendezvous threshold a
+    // blocking send cannot finish until the peer posts its matching recv,
+    // so a send-first order deadlocks symmetric collectives.
+    let mut recv_reqs: Vec<Option<ucx_sys::TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(size);
     for peer in 0..size {
-        if peer != rank {
-            ctx.endpoint(peer)
-                .tag_send(sendbuf, ALLREDUCE_TAG, &tag_param)
-                .expect("allreduce send");
+        if peer == rank {
+            recv_reqs.push(None);
+            continue;
+        }
+        let buf = vec![0u8; msg_size];
+        match worker.tag_recv(buf, ALLREDUCE_TAG, TAG_MASK, &tag_param) {
+            Ok(ucx_sys::Completion::Pending(req)) => recv_reqs.push(Some(req)),
+            Ok(ucx_sys::Completion::Immediate((data, _info))) => {
+                let peer_offset = peer * msg_size;
+                gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
+                recv_reqs.push(None);
+            }
+            Err(_) => recv_reqs.push(None),
         }
     }
 
-    // Receive from all peers
-    let mut recv_buf = vec![0u8; msg_size];
+    // Send our data to all peers
     for peer in 0..size {
         if peer != rank {
-            let req = ctx
-                .worker()
-                .tag_recv(&mut recv_buf, ALLREDUCE_TAG, TAG_MASK, &tag_param)
-                .expect("allreduce recv")
-                .expect("allreduce recv request");
-            while !req.check_finished().unwrap_or(false) {
-                ctx.progress();
-            }
+            osu_common::runtime::send_blocking(
+                ctx.endpoint(peer),
+                worker,
+                sendbuf.to_vec(),
+                ALLREDUCE_TAG,
+                &tag_param,
+            )
+            .expect("allreduce send");
+        }
+    }
+
+    // Wait for the posted recvs and copy into place
+    for (peer, slot) in recv_reqs.iter_mut().enumerate() {
+        if peer == rank {
+            continue;
+        }
+        if let Some(req) = slot.take() {
+            let (data, _info) = osu_common::runtime::recv_wait(worker, req);
             let peer_offset = peer * msg_size;
-            gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&recv_buf);
+            gathered[peer_offset..peer_offset + msg_size].copy_from_slice(&data);
         }
     }
 

@@ -47,6 +47,10 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     let ep = ctx.endpoint(partner);
     let worker = ctx.worker();
 
+    // Unpack the peers' remote keys once (a live RemoteKey borrows its
+    // endpoint; hold `keys` for as long as RMA/AMO operations are issued).
+    let keys = ctx.unpack_remote_keys();
+
     let rma_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
     let flush_param = ucx_sys::RequestParamBuilder::new().no_imm_cmpl().build();
 
@@ -58,8 +62,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let send_buf = vec![1u8; msg_size];
 
         let remote_addr = ctx.remote_mem_addr(partner);
-        let rkey = ctx
-            .remote_rkey(partner)
+        let rkey = keys
+            .rkey(partner)
             .expect("RMA context required for one-sided benchmark");
 
         let mut result = TimingResult::new();
@@ -68,7 +72,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         for _ in 0..skip {
             if rank == 0 {
                 flush_blocking(worker, &flush_param);
-                do_accumulate(ep, &send_buf, remote_addr, rkey, &rma_param);
+                do_accumulate(ep, worker, &send_buf, remote_addr, rkey, &rma_param);
                 flush_blocking(worker, &flush_param);
             } else {
                 flush_blocking(worker, &flush_param);
@@ -81,7 +85,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             let start = Wtime::new();
             if rank == 0 {
                 flush_blocking(worker, &flush_param);
-                do_accumulate(ep, &send_buf, remote_addr, rkey, &rma_param);
+                do_accumulate(ep, worker, &send_buf, remote_addr, rkey, &rma_param);
                 flush_blocking(worker, &flush_param);
             } else {
                 flush_blocking(worker, &flush_param);
@@ -113,6 +117,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 /// This matches the C reference's MPI_Accumulate with MPI_SUM.
 fn do_accumulate(
     ep: &ucx_sys::ep::Ep,
+    worker: &ucx_sys::worker::Worker,
     buf: &[u8],
     remote_addr: u64,
     rkey: &ucx_sys::rma::RemoteKey,
@@ -128,7 +133,7 @@ fn do_accumulate(
         let mut padded = [0u8; 8];
         padded[..buf.len()].copy_from_slice(buf);
         let operand = u64::from_le_bytes(padded);
-        ep.amo_add64(operand, remote_addr, rkey, param)
+        osu_common::runtime::amo_add64_blocking(ep, worker, operand, remote_addr, rkey, param)
             .expect("amo_add64");
     } else {
         // For larger messages, do amo_add64 for each 8-byte chunk
@@ -137,7 +142,7 @@ fn do_accumulate(
 
         for chunk in chunks {
             let operand = u64::from_le_bytes(chunk.try_into().unwrap());
-            ep.amo_add64(operand, remote_addr, rkey, param)
+            osu_common::runtime::amo_add64_blocking(ep, worker, operand, remote_addr, rkey, param)
                 .expect("amo_add64");
         }
 
@@ -146,7 +151,7 @@ fn do_accumulate(
             let mut padded = [0u8; 8];
             padded[..remainder.len()].copy_from_slice(remainder);
             let operand = u64::from_le_bytes(padded);
-            ep.amo_add64(operand, remote_addr, rkey, param)
+            osu_common::runtime::amo_add64_blocking(ep, worker, operand, remote_addr, rkey, param)
                 .expect("amo_add64");
         }
     }
@@ -154,16 +159,7 @@ fn do_accumulate(
 
 /// Flush the worker until all outstanding operations complete.
 fn flush_blocking(worker: &ucx_sys::worker::Worker, param: &ucx_sys::RequestParam) {
-    let req = worker.flush(param).expect("flush");
-    if let Some(r) = req {
-        while !r.check_finished().unwrap_or(false) {
-            loop {
-                if !worker.progress() {
-                    break;
-                }
-            }
-        }
-    }
+    osu_common::runtime::flush_blocking(worker, param);
 }
 
 fn main() {

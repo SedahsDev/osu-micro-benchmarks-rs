@@ -4,26 +4,41 @@
 //! idiomatic MPI-style rank iteration pattern used throughout this module.
 //!
 //! Wires UCC library → context → team with UCX-based OOB allgather callbacks.
+//! The context is created through `UccContext::with_params` with the OOB
+//! callbacks (context-level address exchange) and the team carries the same
+//! OOB for team creation (#12).
 
 #![allow(clippy::needless_range_loop)]
-//! The OOB callbacks use thread-local storage to access the UCX worker and
-//! endpoints during UCC context/team creation.
 
 use std::cell::RefCell;
 use std::os::raw::c_void;
 
-use ucx_sys::RequestParamBuilder;
 use ucx_sys::ep;
 use ucx_sys::worker;
+use ucx_sys::{Completion, RequestParamBuilder, TagRecvRequest};
 
-use ucc::bindings::ucc_oob_coll_t;
-use ucc::context::UccContext;
-use ucc::context::UccContextParams;
+use ucc::context::{UccContext, UccContextParams};
 use ucc::lib_init::UccLib;
-use ucc::team::UccTeam;
-use ucc::team::UccTeamParams;
+use ucc::team::{UccOobColl, UccTeam, UccTeamParams};
 
 use crate::runtime::constants::*;
+
+/// Set to `1` to trace the OOB allgather on stderr (rank/peer/tag only —
+/// no raw pointer values). Off by default so benchmark startup is quiet (#12).
+fn oob_debug_enabled() -> bool {
+    // A UCC callback may run before std's lazy env cache is warm on some
+    // platforms; read the flag directly each time.
+    std::env::var("OSU_OOB_DEBUG")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// Write a debug trace to stderr when `OSU_OOB_DEBUG=1`.
+fn oob_dbg(msg: std::fmt::Arguments<'_>) {
+    if oob_debug_enabled() {
+        eprint!("{}", msg);
+    }
+}
 
 /// Initialize UCC library, context, and team.
 ///
@@ -40,7 +55,10 @@ pub fn init_ucc(
     rank: usize,
     size: usize,
 ) -> Option<ucc::team::UccTeam> {
-    eprintln!("[osu] Initializing UCC — rank={}, size={}", rank, size);
+    oob_dbg(format_args!(
+        "[osu] Initializing UCC — rank={}, size={}\n",
+        rank, size
+    ));
 
     // 1. Store worker + endpoints in thread-local state for OOB callbacks
     OOB_STATE.with(|state| {
@@ -51,7 +69,9 @@ pub fn init_ucc(
         s.rank = rank;
     });
 
-    // 2. Build OOB callback struct
+    // 2. Build OOB callback descriptor (safe wrapper; same C type feeds both
+    //    the context and the team — ucc_context_oob_coll_t is an alias of
+    //    ucc_oob_coll_t)
     let oob_coll = build_oob_coll(rank, size);
 
     // 3. Initialize UCC library
@@ -63,10 +83,13 @@ pub fn init_ucc(
         }
     };
 
-    // 4. Create UCC context with OOB callbacks
+    // 4. Create UCC context WITH the OOB callbacks (#12): the params built
+    //    with `with_oob` are now actually passed through `with_params`, so
+    //    the context gets the OOB allgather for its address exchange instead
+    //    of silently dropping it.
     let mut ctx_params = UccContextParams::default();
     ctx_params.with_oob(oob_coll);
-    let ctx = match UccContext::new(lib) {
+    let ctx = match UccContext::with_params(lib, ctx_params) {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
@@ -77,17 +100,12 @@ pub fn init_ucc(
         }
     };
 
-    // 5. Create UCC team
-    // For single-process mode, use EP=rank + team_size=size
+    // 5. Create UCC team (team-level OOB is used by ucc_team_create)
     let mut team_params = UccTeamParams::default();
     team_params.with_team_size(size as u64);
-    // Set EP and OOB for team creation
-    team_params.inner_mut().ep = rank as u64;
-    team_params.inner_mut().oob = oob_coll;
-    team_params.inner_mut().mask |=
-        ucc::bindings::ucc_team_params_field_UCC_TEAM_PARAM_FIELD_EP as u64;
-    team_params.inner_mut().mask |=
-        ucc::bindings::ucc_team_params_field_UCC_TEAM_PARAM_FIELD_OOB as u64;
+    // For single-process mode, use EP=rank + team_size=size
+    team_params.with_ep(rank as u64);
+    team_params.with_oob(oob_coll);
 
     let team = match UccTeam::with_params(ctx, team_params) {
         Ok(t) => t,
@@ -100,24 +118,22 @@ pub fn init_ucc(
         }
     };
 
-    eprintln!(
-        "[osu] UCC ready — rank={}, size={}, team={:?}",
-        rank,
-        size,
-        team.handle()
-    );
+    oob_dbg(format_args!(
+        "[osu] UCC ready — rank={}, size={}\n",
+        rank, size
+    ));
     Some(team)
 }
 
-/// Build the OOB callback struct with proper function pointers and metadata.
-fn build_oob_coll(rank: usize, size: usize) -> ucc_oob_coll_t {
-    ucc_oob_coll_t {
+/// Build the OOB callback descriptor with proper function pointers and metadata.
+fn build_oob_coll(rank: usize, size: usize) -> UccOobColl {
+    UccOobColl {
         allgather: Some(ucc_oob_allgather),
         req_test: Some(ucc_oob_req_test),
         req_free: Some(ucc_oob_req_free),
         coll_info: std::ptr::null_mut(),
-        n_oob_eps: size as u32,
-        oob_ep: rank as u32,
+        n_oob_eps: size,
+        oob_ep: rank,
     }
 }
 
@@ -155,37 +171,24 @@ impl OobState {
 // context/team creation. We use UCX tag matching.
 
 /// UCC OOB allgather callback.
-#[allow(unused_variables)]
+///
+/// Returns raw `ucc_status_t` (`i32`): `UCC_OK` on success,
+/// `UCC_ERR_NO_MESSAGE` on failure.
 unsafe extern "C" fn ucc_oob_allgather(
     src_buf: *mut c_void,
     recv_buf: *mut c_void,
     size: usize,
     _allgather_info: *mut c_void,
     request: *mut *mut c_void,
-) -> ucc::ucc_status_t {
+) -> i32 {
     if size == 0 || src_buf.is_null() || recv_buf.is_null() || request.is_null() {
         unsafe {
             if !request.is_null() {
                 *request = std::ptr::null_mut();
             }
         }
-        return ucc::ucc_status_t_UCC_OK;
+        return ucc::UccError::Ok as i32;
     }
-
-    let debug_msg = format!(
-        "[OOB] rank={} size={} src={:?} recv={:?}\n",
-        OOB_STATE.with(|s| s.borrow().rank),
-        size,
-        src_buf,
-        recv_buf
-    );
-    let _ = unsafe {
-        libc::write(
-            libc::STDERR_FILENO,
-            debug_msg.as_ptr() as *const _,
-            debug_msg.len(),
-        )
-    };
 
     let result = OOB_STATE.with(|state| {
         let s = state.borrow();
@@ -195,25 +198,17 @@ unsafe extern "C" fn ucc_oob_allgather(
         let my_rank = s.rank;
 
         if worker_ptr.is_null() || endpoints_ptr.is_null() || n_eps == 0 {
-            return Err(-1isize);
+            return Err(());
         }
 
         unsafe {
             let worker = &*worker_ptr;
             let endpoints = std::slice::from_raw_parts(endpoints_ptr, n_eps);
 
-            let dbg = format!(
-                "[OOB] rank={} n_eps={} ep0={:?} ep1={:?}\n",
-                my_rank,
-                n_eps,
-                endpoints[0].handle(),
-                if n_eps > 1 {
-                    endpoints[1].handle()
-                } else {
-                    std::ptr::null_mut()
-                }
-            );
-            let _ = libc::write(libc::STDERR_FILENO, dbg.as_ptr() as *const _, dbg.len());
+            oob_dbg(format_args!(
+                "[OOB] rank={} size={} n_eps={}\n",
+                my_rank, size, n_eps
+            ));
 
             // Place our own data at offset (my_rank * size)
             let my_offset = my_rank * size;
@@ -225,103 +220,129 @@ unsafe extern "C" fn ucc_oob_allgather(
 
             let tag_param = RequestParamBuilder::new().no_imm_cmpl().build();
 
-            let dbg2 = format!("[OOB] rank={} about to post recvs\n", my_rank);
-            let _ = libc::write(libc::STDERR_FILENO, dbg2.as_ptr() as *const _, dbg2.len());
-
-            // Phase 1: Post recv buffers for all peers
-            let mut recv_buffers: Vec<Vec<u8>> = Vec::new();
-            let mut recv_reqs: Vec<Option<ucx_sys::Request>> = Vec::new();
+            // Phase 1: Post recv buffers for all peers (each request owns
+            // its buffer until completion)
+            let mut recv_reqs: Vec<Option<TagRecvRequest<'_, Vec<u8>>>> = Vec::with_capacity(n_eps);
+            let mut recv_data: Vec<Option<Vec<u8>>> = Vec::with_capacity(n_eps);
 
             for peer in 0..n_eps {
                 if peer == my_rank {
-                    recv_buffers.push(Vec::new());
                     recv_reqs.push(None);
+                    recv_data.push(None);
                     continue;
                 }
-                let mut temp_buf = vec![0u8; size];
+                let buf = vec![0u8; size];
                 let peer_tag = UCC_OOB_TAG_BASE + peer as u64;
 
-                let dbg3 = format!(
+                oob_dbg(format_args!(
                     "[OOB] rank={} posting recv from peer={} tag=0x{:x}\n",
                     my_rank, peer, peer_tag
-                );
-                let _ = libc::write(libc::STDERR_FILENO, dbg3.as_ptr() as *const _, dbg3.len());
+                ));
 
-                let recv_result =
-                    worker.tag_recv(&mut temp_buf, peer_tag, UCC_OOB_TAG_MASK, &tag_param);
-                match recv_result {
-                    Ok(Some(req)) => {
-                        recv_buffers.push(temp_buf);
+                match worker.tag_recv(buf, peer_tag, UCC_OOB_TAG_MASK, &tag_param) {
+                    Ok(Completion::Pending(req)) => {
                         recv_reqs.push(Some(req));
+                        recv_data.push(None);
                     }
-                    _ => {
-                        return Err(-2isize);
+                    Ok(Completion::Immediate((data, _info))) => {
+                        // Completed inline (no message expected yet, but be
+                        // correct anyway): keep the payload for phase 3.
+                        recv_reqs.push(None);
+                        recv_data.push(Some(data));
+                    }
+                    Err(_) => {
+                        recv_reqs.push(None);
+                        recv_data.push(None);
+                        return Err(());
                     }
                 }
             }
 
-            let dbg4 = format!("[OOB] rank={} recvs posted, sending\n", my_rank);
-            let _ = libc::write(libc::STDERR_FILENO, dbg4.as_ptr() as *const _, dbg4.len());
-
-            // Phase 2: Send our data to all peers
-            let src_slice = std::slice::from_raw_parts(src_buf as *const u8, size);
+            // Phase 2: Send our data to all peers (each send owns its copy
+            // of the payload until it completes)
             for peer in 0..n_eps {
                 if peer == my_rank {
                     continue;
                 }
                 let tag = UCC_OOB_TAG_BASE + my_rank as u64;
-                match endpoints[peer].tag_send(src_slice, tag, &tag_param) {
-                    Ok(Some(send_req)) => {
-                        while !send_req.check_finished().unwrap_or(false) {
-                            let _ = worker.progress();
+                let mut payload = Vec::with_capacity(size);
+                std::ptr::copy_nonoverlapping(src_buf as *const u8, payload.as_mut_ptr(), size);
+                // SAFETY: `size` bytes were just initialized above.
+                payload.set_len(size);
+
+                match endpoints[peer].tag_send(worker, payload, tag, &tag_param) {
+                    Ok(Completion::Immediate(_)) => {}
+                    Ok(Completion::Pending(mut pending)) => {
+                        // Drive the send to completion before returning.
+                        loop {
+                            match pending.try_complete() {
+                                Ok(_) => break,
+                                Err(in_flight) => {
+                                    pending = in_flight;
+                                    let _ = worker.progress();
+                                }
+                            }
                         }
                     }
-                    Ok(None) => {}
-                    Err(_) => {
-                        return Err(-3isize);
-                    }
+                    Err(_) => return Err(()),
                 }
             }
 
-            let dbg5 = format!("[OOB] rank={} sends done, waiting recvs\n", my_rank);
-            let _ = libc::write(libc::STDERR_FILENO, dbg5.as_ptr() as *const _, dbg5.len());
-
-            // Phase 3: Wait for all recv requests to complete
+            // Phase 3: Wait for all recv requests to complete and gather
             for peer in 0..n_eps {
                 if peer == my_rank {
                     continue;
                 }
-                if let Some(req) = recv_reqs[peer].take() {
-                    while !req.check_finished().unwrap_or(false) {
-                        let _ = worker.progress();
+                let data = if let Some(req) = recv_reqs[peer].take() {
+                    let mut pending = req;
+                    loop {
+                        match pending.try_complete() {
+                            Ok(outcome) => match outcome {
+                                Ok((data, _info)) => break Some(data),
+                                Err(_) => break None,
+                            },
+                            Err(in_flight) => {
+                                pending = in_flight;
+                                let _ = worker.progress();
+                            }
+                        }
                     }
+                } else {
+                    recv_data[peer].take()
+                };
+
+                if let Some(data) = data {
                     let peer_offset = peer * size;
                     let dst_ptr = (recv_buf as *mut u8).add(peer_offset);
-                    std::ptr::copy_nonoverlapping(recv_buffers[peer].as_ptr(), dst_ptr, size);
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr, size);
+                } else if peer != my_rank {
+                    return Err(());
                 }
             }
 
             *request = std::ptr::null_mut();
         }
 
-        Ok(0isize)
+        Ok(())
     });
 
-    if result == Ok(0) {
-        ucc::ucc_status_t_UCC_OK
-    } else {
-        ucc::ucc_status_t_UCC_ERR_NO_MESSAGE
+    match result {
+        Ok(()) => ucc::UccError::Ok as i32,
+        Err(()) => ucc::UccError::ErrNoMessage as i32,
     }
 }
 
 /// UCC OOB request test callback.
-#[allow(unused_variables)]
-unsafe extern "C" fn ucc_oob_req_test(_request: *mut c_void) -> ucc::ucc_status_t {
-    ucc::ucc_status_t_UCC_OK
+///
+/// The allgather completes synchronously and hands back a null request, so
+/// every test reports completion.
+unsafe extern "C" fn ucc_oob_req_test(_request: *mut c_void) -> i32 {
+    ucc::UccError::Ok as i32
 }
 
 /// UCC OOB request free callback.
-#[allow(unused_variables)]
-unsafe extern "C" fn ucc_oob_req_free(_request: *mut c_void) -> ucc::ucc_status_t {
-    ucc::ucc_status_t_UCC_OK
+///
+/// The allgather hands back a null request, so there is nothing to free.
+unsafe extern "C" fn ucc_oob_req_free(_request: *mut c_void) -> i32 {
+    ucc::UccError::Ok as i32
 }

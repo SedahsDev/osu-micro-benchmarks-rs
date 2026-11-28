@@ -33,13 +33,17 @@ The build command above can be run from the workspace root; the sibling path dep
 
 ### OpenSHMEM compatibility boundary
 
-`osu-common` depends on the sibling `../openshmem-rs` crate and contains
-collective routing through its `openshmem::coll` API. That routing is currently
-disabled by an intentionally hardcoded `false` flag: OpenSHMEM performs its own
-PMIx bootstrap and creates a second UCX worker, so enabling it alongside the
-existing `OsUContext` would double-initialize the process. Benchmarks therefore
-continue to use the proven UCC/UCX path until the lifecycle integration is
-resolved and the flag is wired.
+The `openshmem` dependency is **optional** and feature-gated (`cargo build
+--workspace --features osu-collective/openshmem` to opt in; default builds
+do not resolve or build `../openshmem-rs` at all). Behind that feature,
+`osu-common` routes supported collectives through the `openshmem::coll`
+API. The routing itself is currently disabled by an intentionally hardcoded
+`false` flag: OpenSHMEM performs its own PMIx bootstrap and creates a second
+UCX worker, so enabling it alongside the existing `OsUContext` would
+**double-initialize the process — never call `openshmem::init` while an
+`OsUContext` is live**. Benchmarks therefore continue to use the proven
+UCC/UCX path until the lifecycle integration is resolved and the flag is
+wired.
 
 Gather, scatter,
 alltoall, reduce-scatter, variable-count, neighborhood, and nonblocking

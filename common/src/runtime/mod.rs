@@ -25,6 +25,11 @@ mod context;
 mod helpers;
 mod non_blocking;
 mod ucc_oob;
+mod ucx_io;
 
-pub use context::OsUContext;
+pub use context::{OsUContext, RemoteKeys};
 pub use non_blocking::OsURequest;
+pub use ucx_io::{
+    TagInfo, amo_add64_blocking, amo_cswap64_blocking, amo_fadd64_blocking, flush_blocking,
+    recv_blocking, recv_wait, rma_get_blocking, rma_put_blocking, send_blocking, send_wait,
+};
