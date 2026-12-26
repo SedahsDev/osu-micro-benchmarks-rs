@@ -1,20 +1,20 @@
-//! Symmetric-heap helpers for one-sided RMA windows.
-//!
-//! One-sided benchmarks allocate their RMA target windows from OpenSHMEM's
-//! symmetric heap ([`openshmem::symheap::malloc`] + a local write pointer
-//! via [`openshmem::symheap::malloc_local_ptr`]), addressing peers by byte
-//! offset from the heap base — the same address arithmetic every openshmem
-//! RMA operation uses internally.
+//! Page-aligned buffers in OpenSHMEM's symmetric heap.
 
-use openshmem::symheap::{self, SymPtr};
+use openshmem::addr::SymAddr;
+use openshmem::symheap::{self, SymMut, SymRef, SymSlice};
+use std::ops::{Deref, DerefMut, Range};
+
+/// The C reference aligns its buffers to a page. The alignment matters: a copy
+/// between buffers at different offsets in a page can be several times slower.
+const PAGE: usize = 4096;
 
 /// openshmem's default symmetric heap size, mirrored so the reservation
 /// below never shrinks it (`SHMEM_SYMMETRIC_SIZE` overrides it; see
 /// `openshmem::symheap::SymHeap::new`).
 const DEFAULT_HEAP_SIZE: usize = 64 * 1024 * 1024;
 
-/// Headroom on top of the requested allocation so the heap always has slack
-/// for the 8-byte allocation rounding and any small extra buffers.
+/// Headroom on top of the requested allocation for page alignment and small
+/// extra buffers.
 const HEAP_SLACK: usize = 1024 * 1024;
 
 /// Reserve symmetric-heap room before [`openshmem::init`].
@@ -49,10 +49,12 @@ pub fn reserve_symmetric_heap(bytes: usize) {
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(DEFAULT_HEAP_SIZE);
     if current < needed {
-        eprintln!(
-            "[osu] raising SHMEM_SYMMETRIC_SIZE to cover the {bytes}-byte window \
-             ({current} -> {needed} bytes)"
-        );
+        if std::env::var("PMIX_RANK").as_deref() == Ok("0") {
+            eprintln!(
+                "[osu] raising SHMEM_SYMMETRIC_SIZE to cover {bytes} bytes of buffers \
+                 ({current} -> {needed} bytes)"
+            );
+        }
         // SAFETY: as above — pre-init, single-threaded startup.
         unsafe {
             std::env::set_var("SHMEM_SYMMETRIC_SIZE", needed.to_string());
@@ -60,78 +62,68 @@ pub fn reserve_symmetric_heap(bytes: usize) {
     }
 }
 
-/// A symmetric allocation usable as a one-sided RMA window.
+/// A page-aligned buffer in the symmetric heap.
 ///
-/// The allocation is symmetric: the same byte offset from the heap base
-/// addresses this PE's copy and every peer's copy, which is exactly how the
-/// RMA operations address the remote window (`dst_offset = window.offset()
-/// + within-window offset`).
-pub struct SymWindow {
-    ptr: SymPtr,
+/// Every rank must allocate the same buffers in the same order. Then a buffer
+/// has the same [`addr`](Self::addr) on all ranks, which is how RMA
+/// addresses a peer's copy.
+pub struct SymBuffer {
+    memory: SymSlice<u8>,
+    start: usize,
     len: usize,
-    offset: usize,
-    local: *mut u8,
 }
 
-impl SymWindow {
-    /// Allocate a `len`-byte window from the symmetric heap.
-    ///
-    /// Requires an initialized OpenSHMEM runtime
-    /// ([`crate::runtime::OsUContext::init_with_heap`]); the reservation
-    /// made there is what guarantees the allocation fits.
+impl SymBuffer {
+    /// Allocate `len` bytes. Needs an [`OsUContext`](crate::runtime::OsUContext).
     pub fn alloc(len: usize) -> Self {
-        let ptr = symheap::malloc(len)
-            .unwrap_or_else(|error| panic!("symmetric window malloc failed: {error}"));
-        let offset = ptr
-            .offset_from(
-                symheap::heap_base()
-                    .unwrap_or_else(|error| panic!("symmetric heap base failed: {error}")),
+        let memory = symheap::malloc_slice::<u8>(len + PAGE).unwrap_or_else(|error| {
+            panic!(
+                "no room for a buffer of {len} bytes in the symmetric heap ({error}). \
+                 Set SHMEM_SYMMETRIC_SIZE to a larger number of bytes"
             )
-            .unwrap_or_else(|error| panic!("symmetric window offset failed: {error}"));
-        let local = symheap::malloc_local_ptr(ptr)
-            .unwrap_or_else(|error| panic!("symmetric window local pointer failed: {error}"));
-        Self {
-            ptr,
-            len,
-            offset,
-            local,
-        }
+        });
+        let start = memory.as_ptr().addr().wrapping_neg() % PAGE;
+        Self { memory, start, len }
     }
 
-    /// This window's byte offset in the symmetric heap — identical on every
-    /// PE, so the same value addresses any peer's window copy.
-    pub fn offset(&self) -> usize {
-        self.offset
+    fn range(&self, range: Range<usize>) -> Range<usize> {
+        assert!(range.end <= self.len, "{range:?} is outside {}", self.len);
+        self.start + range.start..self.start + range.end
     }
 
-    /// The window's length in bytes.
-    pub fn len(&self) -> usize {
-        self.len
+    /// The address of this buffer on every rank.
+    pub fn addr(&self) -> SymAddr {
+        self.addr_at(0)
     }
 
-    /// True when the window is a zero-length allocation.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
+    /// The address of the byte at `offset` on every rank.
+    pub fn addr_at(&self, offset: usize) -> SymAddr {
+        self.memory.sym_addr_at(self.start + offset)
     }
 
-    /// This PE's local view of the window, for initialization and reads.
-    pub fn local(&self) -> &[u8] {
-        // SAFETY: `local` is the process-local pointer of this PE's own heap
-        // allocation, valid while the OpenSHMEM runtime lives; the window
-        // owns the allocation and hands out only one view at a time.
-        unsafe { std::slice::from_raw_parts(self.local, self.len) }
+    /// Part of this rank's copy, as the source of an operation.
+    pub fn sym(&self, range: Range<usize>) -> SymRef<'_, u8> {
+        self.memory.sym(self.range(range))
     }
 
-    /// This PE's local, mutable view of the window, for initialization.
-    pub fn local_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as `local`, with the mutable view confined to this call.
-        unsafe { std::slice::from_raw_parts_mut(self.local, self.len) }
+    /// Part of this rank's copy, as the destination of an operation.
+    pub fn sym_mut(&mut self, range: Range<usize>) -> SymMut<'_, u8> {
+        let range = self.range(range);
+        self.memory.sym_mut(range)
     }
 }
 
-impl Drop for SymWindow {
-    fn drop(&mut self) {
-        // Best-effort: the heap is reclaimed wholesale at finalize anyway.
-        let _ = symheap::free(self.ptr);
+impl Deref for SymBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.memory[self.range(0..self.len)]
+    }
+}
+
+impl DerefMut for SymBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        let range = self.range(0..self.len);
+        &mut self.memory[range]
     }
 }

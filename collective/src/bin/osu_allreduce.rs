@@ -1,10 +1,8 @@
 //! OSU MPI Allreduce Latency Test
 //!
-//! Measures allreduce latency with a byte-wise SUM. openshmem's
-//! reduction-taking entry points are not nameable from this workspace
-//! (their `UccReductionOp` operand is not re-exported by openshmem), so
-//! the allreduce is expressed as an allgather plus a local byte-wise SUM
-//! — the same expression the previous tag fallback used.
+//! Measures allreduce latency with a byte-wise SUM on the OpenSHMEM UCC
+//! allreduce (`openshmem::coll::reduce`). It is in place, like
+//! `MPI_IN_PLACE`; the C reference uses separate buffers by default.
 //!
 //! Requires at least 2 processes.
 //!
@@ -15,16 +13,10 @@
 //! ```
 use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::OsUContext;
+use osu_common::runtime::{OsUContext, SymBuffer};
 use osu_common::timing::Wtime;
 use std::io;
 use std::process;
-
-/// Perform a blocking allreduce (allgather + local byte-wise SUM).
-fn allreduce_blocking(ctx: &OsUContext, sendbuf: &[u8], recvbuf: &mut [u8]) {
-    let reduced = ctx.allreduce_sum_u8(sendbuf);
-    recvbuf.copy_from_slice(&reduced);
-}
 
 /// Run the allreduce latency benchmark.
 fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
@@ -40,8 +32,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
     // Allocate the maximum buffer needed
     let max_buf_size = args.max_message_size;
-    let mut sendbuf = vec![1u8; max_buf_size];
-    let mut recvbuf = vec![0u8; max_buf_size];
+    let mut buf = SymBuffer::alloc(max_buf_size);
 
     // Barrier so all processes are ready
     ctx.barrier();
@@ -51,17 +42,13 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         let skip = args.get_skip(BenchClass::Collective, msg_size);
 
         // Initialize send buffer
-        for item in sendbuf.iter_mut().take(msg_size) {
+        for item in buf.iter_mut().take(msg_size) {
             *item = (rank + 1) as u8;
         }
 
-        // Use the slice for this message size
-        let send_slice = &sendbuf[..msg_size];
-        let recv_slice = &mut recvbuf[..msg_size];
-
         // Warmup iterations
         for _ in 0..skip {
-            allreduce_blocking(ctx, send_slice, recv_slice);
+            ctx.allreduce_sum(buf.sym_mut(0..msg_size));
             ctx.barrier();
         }
 
@@ -70,7 +57,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            allreduce_blocking(ctx, send_slice, recv_slice);
+            ctx.allreduce_sum(buf.sym_mut(0..msg_size));
             let elapsed_us = t_start.elapsed_us();
             // Barrier after each iteration to synchronize
             ctx.barrier();
@@ -98,7 +85,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init();
+    let ctx = OsUContext::init_for_collective(args.max_message_size);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {

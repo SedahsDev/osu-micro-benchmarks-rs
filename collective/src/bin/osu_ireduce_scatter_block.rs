@@ -17,7 +17,6 @@
 //! ```
 use osu_common::cli::message_sizes;
 use osu_common::nbc;
-use osu_common::runtime::sum_blocks;
 
 fn main() {
     nbc::run(
@@ -28,11 +27,7 @@ fn main() {
             sizes.retain(|size| size % ctx.size() == 0);
             sizes
         },
-        |ctx, size| vec![(ctx.rank() + 1) as u8; size],
-        |ctx, buf, _| ctx.ireduce_scatter(buf),
-        |ctx, request, size| {
-            // Local byte-wise SUM. This rank's block is a slice of it
-            sum_blocks(&request.result::<u8>(), size, ctx.size())
-        },
+        |ctx, size| (size, size / ctx.size()),
+        |ctx, source, dest| ctx.ireduce_scatter_sum(source, dest),
     );
 }

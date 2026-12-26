@@ -14,7 +14,7 @@
 
 use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::OsUContext;
+use osu_common::runtime::{OsUContext, SymBuffer};
 use osu_common::timing::Wtime;
 use std::io;
 use std::process;
@@ -34,8 +34,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     // Allocate buffers — send/recv need size * max_message_size
     let max_buf_size = args.max_message_size;
     let total_buf_size = max_buf_size * size;
-    let mut sendbuf = vec![0u8; total_buf_size];
-    let mut recvbuf = vec![0u8; total_buf_size];
+    let mut sendbuf = SymBuffer::alloc(total_buf_size);
+    let mut recvbuf = SymBuffer::alloc(total_buf_size);
 
     // Barrier so all processes are ready
     ctx.barrier();
@@ -51,13 +51,12 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             }
         }
 
-        let send_slice = &sendbuf[..msg_size * size];
-        let recv_slice = &mut recvbuf[..msg_size * size];
-
         // Warmup iterations
         for _ in 0..skip {
-            let exchanged = ctx.alltoall(send_slice);
-            recv_slice.copy_from_slice(&exchanged);
+            ctx.alltoall(
+                sendbuf.sym(0..msg_size * size),
+                recvbuf.sym_mut(0..msg_size * size),
+            );
             ctx.barrier();
         }
 
@@ -66,9 +65,11 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            let exchanged = ctx.alltoall(send_slice);
+            ctx.alltoall(
+                sendbuf.sym(0..msg_size * size),
+                recvbuf.sym_mut(0..msg_size * size),
+            );
             let elapsed_us = t_start.elapsed_us();
-            recv_slice.copy_from_slice(&exchanged);
             // Barrier after each iteration to synchronize
             ctx.barrier();
 
@@ -95,7 +96,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init();
+    let ctx = OsUContext::init_for_collective(args.max_message_size);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {

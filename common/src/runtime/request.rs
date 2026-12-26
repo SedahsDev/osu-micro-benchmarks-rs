@@ -7,9 +7,8 @@
 
 /// A posted non-blocking collective.
 ///
-/// Poll with [`Self::test`] or drive to completion with [`Self::wait`];
-/// the received data (gather-style ops) is available via [`Self::result`]
-/// once complete.
+/// Poll with [`Self::test`] or drive to completion with [`Self::wait`]. The
+/// result is then in the destination, which this borrows until it is dropped.
 pub struct OsURequest<'a> {
     inner: openshmem::coll::CollectiveRequest<'a>,
 }
@@ -31,12 +30,5 @@ impl<'a> OsURequest<'a> {
         self.inner
             .wait()
             .unwrap_or_else(|error| panic!("non-blocking collective wait failed: {error}"));
-    }
-
-    /// The request's received values, once it has completed.
-    pub fn result<T: openshmem::rma::Pod>(&self) -> Vec<T> {
-        self.inner
-            .result::<T>()
-            .unwrap_or_else(|error| panic!("non-blocking collective result failed: {error}"))
     }
 }

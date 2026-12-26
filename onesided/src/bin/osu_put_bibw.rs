@@ -16,7 +16,7 @@
 use openshmem::rma;
 use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::{OsUContext, SymWindow};
+use osu_common::runtime::{OsUContext, SymBuffer};
 use osu_common::timing::Wtime;
 use std::io;
 use std::process;
@@ -24,7 +24,7 @@ use std::process;
 /// Run the Put bidirectional bandwidth benchmark.
 ///
 /// Both ranks post windows of puts to each other's symmetric windows.
-fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
+fn run_benchmark(ctx: &OsUContext, win: &SymBuffer, args: &CliArgs) {
     let rank = ctx.rank();
     let size = ctx.size();
 
@@ -37,26 +37,23 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
 
     let partner = 1 - rank;
     let window_size = args.window_size;
-    let base = win.offset();
+
+    let mut send_buf = SymBuffer::alloc(args.max_message_size * window_size);
 
     for msg_size in message_sizes(args) {
         let iterations = args.get_iterations(BenchClass::Bandwidth, msg_size);
         let skip = args.get_skip(BenchClass::Bandwidth, msg_size);
 
-        // One buffer per window slot
-        let send_slots: Vec<Vec<u8>> = (0..window_size)
-            .map(|slot| {
-                let mut buf = vec![0u8; msg_size];
-                for (i, byte) in buf.iter_mut().enumerate() {
-                    *byte = ((slot + i) % 256) as u8;
-                }
-                buf
-            })
-            .collect();
+        // One block per window slot
+        for (slot, block) in send_buf.chunks_mut(msg_size).take(window_size).enumerate() {
+            for (i, byte) in block.iter_mut().enumerate() {
+                *byte = ((slot + i) % 256) as u8;
+            }
+        }
 
         // Skip warmup iterations — both ranks participate
         for _ in 0..skip {
-            do_put_window(partner, base, &send_slots, msg_size);
+            do_put_window(partner, win, &send_buf, msg_size, window_size);
         }
 
         // Hold the passive target PE here until the origin's warmup for
@@ -67,7 +64,7 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
         let mut total_us: f64 = 0.0;
         for _ in 0..iterations {
             let start = Wtime::new();
-            do_put_window(partner, base, &send_slots, msg_size);
+            do_put_window(partner, win, &send_buf, msg_size, window_size);
             total_us += start.elapsed_us();
         }
 
@@ -93,17 +90,24 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
 /// Post a full window of non-blocking puts, drain it, then remotely
 /// complete it.
 ///
-/// The `putmem_nb` waits only reach local completion; `quiet_pe` is the
+/// The `put_nb` waits only reach local completion; `quiet_pe` is the
 /// remote flush, so each rank's timed window includes its own direction
 /// being remotely complete.
-fn do_put_window(partner: usize, base: usize, slots: &[Vec<u8>], msg_size: usize) {
-    let mut requests = Vec::with_capacity(slots.len());
-    for (slot, buf) in slots.iter().enumerate() {
-        requests
-            .push(rma::putmem_nb(partner, buf, base + slot * msg_size).expect("shmem putmem_nb"));
+fn do_put_window(
+    partner: usize,
+    win: &SymBuffer,
+    buf: &SymBuffer,
+    msg_size: usize,
+    window_size: usize,
+) {
+    let mut requests = Vec::with_capacity(window_size);
+    for slot in 0..window_size {
+        let at = slot * msg_size;
+        let block = buf.sym(at..at + msg_size);
+        requests.push(rma::put_nb(partner, block, win.addr_at(at)).expect("shmem put_nb"));
     }
     for request in &mut requests {
-        request.wait().expect("putmem_nb wait");
+        request.wait().expect("put_nb wait");
     }
     rma::quiet_pe(partner).expect("shmem quiet_pe");
 }
@@ -111,10 +115,11 @@ fn do_put_window(partner: usize, base: usize, slots: &[Vec<u8>], msg_size: usize
 fn main() {
     let args = CliArgs::parse();
 
-    // The window must hold window_size copies of the largest message
+    // The window and the local buffer must each hold window_size copies of the
+    // largest message
     let window_bytes = args.max_message_size * args.window_size;
-    let ctx = OsUContext::init_with_heap(window_bytes);
-    let win = SymWindow::alloc(window_bytes);
+    let ctx = OsUContext::init_with_heap(2 * window_bytes);
+    let win = SymBuffer::alloc(window_bytes);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {

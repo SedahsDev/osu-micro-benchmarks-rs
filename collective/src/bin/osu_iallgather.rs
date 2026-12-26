@@ -21,8 +21,7 @@ fn main() {
     nbc::run(
         "Non-blocking Allgather",
         |_, args| message_sizes(args),
-        |ctx, size| vec![(ctx.rank() + 1) as u8; size],
-        |ctx, buf, _| ctx.iallgather(buf),
-        |_, _, _| (),
+        |ctx, size| (size, size * ctx.size()),
+        |ctx, source, dest| ctx.iallgather(source, dest),
     );
 }

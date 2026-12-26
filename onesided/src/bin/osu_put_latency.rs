@@ -18,10 +18,11 @@
 //! prterun -np 2 ./target/release/osu_put_latency
 //! ```
 
+use openshmem::addr::SymAddr;
 use openshmem::rma;
 use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::{OsUContext, SymWindow};
+use osu_common::runtime::{OsUContext, SymBuffer};
 use osu_common::timing::{TimingResult, Wtime};
 use std::io;
 use std::process;
@@ -30,7 +31,7 @@ use std::process;
 ///
 /// Rank 0 puts to Rank 1's symmetric window; Rank 1 is passive (the fence
 /// sync model — the target performs no per-iteration work).
-fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
+fn run_benchmark(ctx: &OsUContext, win: &SymBuffer, args: &CliArgs) {
     let rank = ctx.rank();
     let size = ctx.size();
 
@@ -42,15 +43,16 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     }
 
     let partner = 1 - rank;
-    let target = win.offset();
+    let target = win.addr();
+
+    let mut send_buf = SymBuffer::alloc(args.max_message_size);
 
     for msg_size in message_sizes(args) {
         let iterations = args.get_iterations(BenchClass::Latency, msg_size);
         let skip = args.get_skip(BenchClass::Latency, msg_size);
 
-        // Allocate send buffer with a pattern
-        let mut send_buf = vec![0u8; msg_size];
-        for (i, byte) in send_buf.iter_mut().enumerate() {
+        // Fill the send buffer with a pattern
+        for (i, byte) in send_buf[..msg_size].iter_mut().enumerate() {
             *byte = (i % 256) as u8;
         }
 
@@ -59,7 +61,7 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
         // Skip warmup iterations
         for _ in 0..skip {
             if rank == 0 {
-                do_put(partner, target, &send_buf);
+                do_put(partner, target, &send_buf[..msg_size]);
             }
         }
 
@@ -71,7 +73,7 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
         for _ in 0..iterations {
             let start = Wtime::new();
             if rank == 0 {
-                do_put(partner, target, &send_buf);
+                do_put(partner, target, &send_buf[..msg_size]);
             }
             let elapsed = start.elapsed_us();
             result.add(elapsed);
@@ -97,13 +99,13 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     }
 }
 
-/// Put `buf` into the partner's window at offset `target`, then remotely
+/// Put `buf` into the partner's window at `target`, then remotely
 /// complete it.
 ///
 /// `putmem` returns when the put request is locally complete; `quiet_pe`
 /// is the remote flush, so the timed window covers the full put RTT
 /// (the `MPI_Put` + `MPI_Win_flush` the C reference times).
-fn do_put(partner: usize, target: usize, buf: &[u8]) {
+fn do_put(partner: usize, target: SymAddr, buf: &[u8]) {
     rma::putmem(partner, buf, target).expect("shmem putmem");
     rma::quiet_pe(partner).expect("shmem quiet_pe");
 }
@@ -111,10 +113,10 @@ fn do_put(partner: usize, target: usize, buf: &[u8]) {
 fn main() {
     let args = CliArgs::parse();
 
-    // The symmetric window must hold the largest message
+    // The window and the local buffer must each hold the largest message
     let window_bytes = args.max_message_size;
-    let ctx = OsUContext::init_with_heap(window_bytes);
-    let win = SymWindow::alloc(window_bytes);
+    let ctx = OsUContext::init_with_heap(2 * window_bytes);
+    let win = SymBuffer::alloc(window_bytes);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {

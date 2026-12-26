@@ -21,13 +21,7 @@ fn main() {
     nbc::run(
         "Non-blocking Alltoall",
         |_, args| message_sizes(args),
-        |ctx, size| {
-            // One block per peer
-            (0..ctx.size())
-                .flat_map(|peer| vec![(peer + 1) as u8; size])
-                .collect()
-        },
-        |ctx, buf, _| ctx.ialltoall(buf),
-        |_, _, _| (),
+        |ctx, size| (size * ctx.size(), size * ctx.size()),
+        |ctx, source, dest| ctx.ialltoall(source, dest),
     );
 }

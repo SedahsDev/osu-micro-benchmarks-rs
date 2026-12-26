@@ -21,8 +21,7 @@ fn main() {
     nbc::run(
         "Non-blocking Bcast",
         |_, args| message_sizes(args),
-        |ctx, size| vec![if ctx.rank() == 0 { 0xA5 } else { 0 }; size],
-        |ctx, buf, _| ctx.ibcast(buf, 0),
-        |_, _, _| (),
+        |_, size| (0, size),
+        |ctx, _, values| ctx.ibcast(values, 0),
     );
 }

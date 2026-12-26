@@ -21,12 +21,7 @@ fn main() {
     nbc::run(
         "Non-blocking Scatter",
         |_, args| message_sizes(args),
-        |ctx, size| {
-            // Only the root contributes the full scatter source
-            let blocks = if ctx.rank() == 0 { ctx.size() } else { 0 };
-            (0..blocks * size).map(|i| (i % 256) as u8).collect()
-        },
-        |ctx, buf, size| ctx.iscatter(buf, size, 0),
-        |_, _, _| (),
+        |ctx, size| (size * ctx.size(), size),
+        |ctx, source, dest| ctx.iscatter(source, dest, 0),
     );
 }

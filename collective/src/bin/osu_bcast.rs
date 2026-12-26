@@ -16,7 +16,7 @@
 
 use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::OsUContext;
+use osu_common::runtime::{OsUContext, SymBuffer};
 use osu_common::timing::Wtime;
 use std::io;
 use std::process;
@@ -35,7 +35,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 
     // In-place broadcast buffer — the root's copy is the source
     let max_buf_size = args.max_message_size;
-    let mut buf = vec![0u8; max_buf_size];
+    let mut buf = SymBuffer::alloc(max_buf_size);
 
     // Barrier so all processes are ready
     ctx.barrier();
@@ -51,11 +51,9 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             }
         }
 
-        let buf_slice = &mut buf[..msg_size];
-
         // Warmup iterations
         for _ in 0..skip {
-            ctx.bcast(buf_slice, 0);
+            ctx.bcast(buf.sym_mut(0..msg_size), 0);
             ctx.barrier();
         }
 
@@ -64,7 +62,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            ctx.bcast(buf_slice, 0);
+            ctx.bcast(buf.sym_mut(0..msg_size), 0);
             let elapsed_us = t_start.elapsed_us();
             // Barrier after each iteration to synchronize
             ctx.barrier();
@@ -92,7 +90,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init();
+    let ctx = OsUContext::init_for_collective(args.max_message_size);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
