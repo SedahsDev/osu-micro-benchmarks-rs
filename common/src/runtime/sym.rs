@@ -1,17 +1,14 @@
 //! Page-aligned buffers in OpenSHMEM's symmetric heap.
 
 use openshmem::addr::SymAddr;
-use openshmem::symheap::{self, SymMut, SymRef, SymSlice};
+use openshmem::env::SYMMETRIC_SIZE;
+use openshmem::symheap::{self, AllocMode, HeapConfig, SymMut, SymRef, SymSlice};
+use std::ffi::OsStr;
 use std::ops::{Deref, DerefMut, Range};
 
 /// The C reference aligns its buffers to a page. The alignment matters: a copy
 /// between buffers at different offsets in a page can be several times slower.
 const PAGE: usize = 4096;
-
-/// openshmem's default symmetric heap size, mirrored so the reservation
-/// below never shrinks it (`SHMEM_SYMMETRIC_SIZE` overrides it; see
-/// `openshmem::symheap::SymHeap::new`).
-const DEFAULT_HEAP_SIZE: usize = 64 * 1024 * 1024;
 
 /// Headroom on top of the requested allocation for page alignment and small
 /// extra buffers.
@@ -26,8 +23,8 @@ const HEAP_SLACK: usize = 1024 * 1024;
 ///   hosts — the gups-rs pattern. An explicit user setting (including the
 ///   private-heap default) is honored as-is.
 /// * `SHMEM_SYMMETRIC_SIZE` is raised to cover `bytes` when the current
-///   setting cannot. An explicit user setting that already covers the
-///   request is left untouched.
+///   setting cannot. A setting that already covers the request is left
+///   untouched, and so is an invalid one, which `openshmem::init` refuses.
 ///
 /// Both variables are read once inside `openshmem::init`, so this must be
 /// called before it.
@@ -43,12 +40,10 @@ pub fn reserve_symmetric_heap(bytes: usize) {
     if bytes == 0 {
         return;
     }
-    let needed = bytes.saturating_add(HEAP_SLACK);
-    let current = std::env::var("SHMEM_SYMMETRIC_SIZE")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_HEAP_SIZE);
-    if current < needed {
+    let size = |name| std::env::var_os(name);
+    let shmem = size(SYMMETRIC_SIZE.name);
+    let sma = size(SYMMETRIC_SIZE.deprecated);
+    if let Some((current, needed)) = too_small(shmem.as_deref(), sma.as_deref(), bytes) {
         if std::env::var("PMIX_RANK").as_deref() == Ok("0") {
             eprintln!(
                 "[osu] raising SHMEM_SYMMETRIC_SIZE to cover {bytes} bytes of buffers \
@@ -57,9 +52,19 @@ pub fn reserve_symmetric_heap(bytes: usize) {
         }
         // SAFETY: as above — pre-init, single-threaded startup.
         unsafe {
-            std::env::set_var("SHMEM_SYMMETRIC_SIZE", needed.to_string());
+            std::env::set_var(SYMMETRIC_SIZE.name, needed.to_string());
         }
     }
+}
+
+/// The current and the needed heap size, if the heap that openshmem would
+/// create with these values of its two size variables cannot hold `bytes`.
+fn too_small(shmem: Option<&OsStr>, sma: Option<&OsStr>, bytes: usize) -> Option<(usize, usize)> {
+    let current = HeapConfig::from_values(shmem, sma, AllocMode::Allocate)
+        .ok()?
+        .size;
+    let needed = bytes.saturating_add(HEAP_SLACK);
+    (current < needed).then_some((current, needed))
 }
 
 /// A page-aligned buffer in the symmetric heap.
@@ -125,5 +130,29 @@ impl DerefMut for SymBuffer {
     fn deref_mut(&mut self) -> &mut [u8] {
         let range = self.range(0..self.len);
         &mut self.memory[range]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The heap grows only if it is too small, whichever way openshmem lets the
+    /// user give its size.
+    #[test]
+    fn heap_size_settings_are_read_like_openshmem_does() {
+        const MIB: usize = 1 << 20;
+        let check = |shmem: Option<&str>, sma: Option<&str>, mib: usize| {
+            too_small(shmem.map(OsStr::new), sma.map(OsStr::new), mib * MIB)
+                .map(|(current, needed)| (current / MIB, needed / MIB))
+        };
+        assert_eq!(check(None, None, 63), None);
+        assert_eq!(check(None, None, 64), Some((64, 65)));
+        assert_eq!(check(Some("128M"), None, 64), None);
+        assert_eq!(check(Some("134217728"), None, 64), None);
+        assert_eq!(check(Some("2M"), None, 33), Some((2, 34)));
+        assert_eq!(check(None, Some("128M"), 64), None);
+        assert_eq!(check(Some("2M"), Some("128M"), 64), Some((2, 65)));
+        assert_eq!(check(Some("lots"), None, 64), None);
     }
 }
