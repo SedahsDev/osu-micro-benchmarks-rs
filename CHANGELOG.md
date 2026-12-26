@@ -2,6 +2,16 @@
 
 ## Unreleased (openshmem-only port)
 
+- **No benchmark copies message data any more.** Ported to the zero-copy
+  openshmem-rs API. All message buffers are page-aligned symmetric memory
+  (`runtime::SymBuffer`, which replaces `SymWindow`), and results arrive in the
+  destination instead of a new `Vec`.
+- **The reduction benchmarks measure a reduction.** `osu_reduce`,
+  `osu_allreduce` (also `_bw` and `_latency`), `osu_reduce_scatter`,
+  `osu_reduce_scatter_block` and their non-blocking forms used an allgather or a
+  gather and summed locally. They now call UCC's reductions. Reduce and allreduce
+  are in place, like `MPI_IN_PLACE`.
+- Collective benchmarks size the symmetric heap for `-M` and up to 32 ranks.
 - The non-blocking collective benchmarks measure overlap like OSU 7.5.2. They
   compute between post and wait for as long as the operation takes alone,
   average over all ranks, and print the C columns. "Overlap" was the total time
@@ -26,15 +36,13 @@
   symmetric heap, `openshmem::rma`, and `openshmem::coll`. `ucx-sys`, `pmix`,
   and `ucc` are no longer workspace dependencies (openshmem's own transitive
   deps only).
-- One-sided family on `openshmem::rma`: symmetric-heap windows
-  (`symheap::malloc` + `malloc_local_ptr`), blocking put/get, non-blocking
-  `putmem_nb`/`getmem_nb` request windows for the bandwidth bins, and remote
-  atomics (`atomic_add`/`atomic_fadd`/`atomic_cswap`) for
+- One-sided family on `openshmem::rma`: symmetric-heap windows,
+  blocking put/get, non-blocking `put_nb`/`get_nb` request windows for the
+  bandwidth bins, and remote atomics (`atomic_add`/`atomic_fadd`/`atomic_cswap`) for
   acc/fop/cas/get-accumulate.
 - Collective family on `openshmem::coll`: barrier, broadcast, allgather,
-  gather, scatter, alltoall, and their `_nb` variants; reductions expressed
-  as allgather/gather + local byte-wise SUM (openshmem's reduction-op operand
-  is not re-exported and this workspace must not name `ucc`).
+  gather, scatter, alltoall, and their `_nb` variants, and the
+  reductions.
 - Dropped from the workspace on this branch: `pt2pt`, `congestion`,
   `startup`, and the collective `v`/`w`/neighbor/persistent bins — SHMEM has
   no tag matching; they return with a future SHMEM tag-extension proposal.

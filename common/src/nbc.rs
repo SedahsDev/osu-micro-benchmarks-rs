@@ -2,8 +2,9 @@
 
 use crate::cli::{BenchClass, CliArgs, LARGE_MESSAGE_SIZE};
 use crate::output::{self, BenchmarkType, NbcTimes};
-use crate::runtime::{OsUContext, OsURequest};
+use crate::runtime::{OsUContext, OsURequest, SymBuffer};
 use crate::timing::Wtime;
+use openshmem::symheap::{SymMut, SymRef};
 use std::hint::black_box;
 use std::io;
 use std::process;
@@ -16,20 +17,17 @@ use std::process;
 /// time that the computation hid. Times are averages over all ranks.
 ///
 /// * `sizes` returns the message sizes to measure.
-/// * `buffer` creates the send buffer for a message size.
-/// * `post` starts the collective on that buffer.
-/// * `finish` does the local work that completes the operation. It runs inside
-///   the timed wait, as the blocking benchmarks time it too. It cannot overlap
-///   with the computation.
-pub fn run<T>(
+/// * `lengths` returns the lengths of the source and the destination for a
+///   message size. An operation that works in place only has a destination.
+/// * `post` starts the collective on those buffers.
+pub fn run(
     name: &str,
     sizes: impl Fn(&OsUContext, &CliArgs) -> Vec<usize>,
-    buffer: impl Fn(&OsUContext, usize) -> Vec<u8>,
-    post: impl for<'a> Fn(&OsUContext, &'a mut [u8], usize) -> OsURequest<'a>,
-    finish: impl Fn(&OsUContext, &OsURequest<'_>, usize) -> T,
+    lengths: impl Fn(&OsUContext, usize) -> (usize, usize),
+    post: impl for<'a> Fn(&OsUContext, SymRef<'a, u8>, SymMut<'a, u8>) -> OsURequest<'a>,
 ) {
     let args = CliArgs::parse();
-    let ctx = OsUContext::init();
+    let ctx = OsUContext::init_for_collective(args.max_message_size);
     let rank = ctx.rank();
 
     if rank == 0 {
@@ -58,16 +56,19 @@ pub fn run<T>(
         };
         let iterations = args.get_iterations(BenchClass::Collective, count_size);
         let skip = args.get_skip(BenchClass::Collective, count_size);
-        let mut buf = buffer(&ctx, size);
+        let (source_len, dest_len) = lengths(&ctx, size);
+        let mut source = SymBuffer::alloc(source_len);
+        let mut dest = SymBuffer::alloc(dest_len);
+        source.fill((rank + 1) as u8);
+        dest.fill((rank + 1) as u8);
 
         // Pure communication time: the operation without any computation
         let mut pure = 0.0;
         ctx.barrier();
         for i in 0..(iterations + skip) {
             let start = Wtime::new();
-            let mut request = post(&ctx, &mut buf, size);
+            let mut request = post(&ctx, source.sym(0..source_len), dest.sym_mut(0..dest_len));
             request.wait();
-            black_box(finish(&ctx, &request, size));
             let elapsed = start.elapsed_us();
 
             if i >= skip {
@@ -88,7 +89,7 @@ pub fn run<T>(
             let start = Wtime::new();
 
             let init_start = Wtime::new();
-            let mut request = post(&ctx, &mut buf, size);
+            let mut request = post(&ctx, source.sym(0..source_len), dest.sym_mut(0..dest_len));
             let init_time = init_start.elapsed_us();
 
             let compute_start = Wtime::new();
@@ -99,7 +100,6 @@ pub fn run<T>(
 
             let wait_start = Wtime::new();
             request.wait();
-            black_box(finish(&ctx, &request, size));
             let wait_time = wait_start.elapsed_us();
 
             let overall_time = start.elapsed_us();

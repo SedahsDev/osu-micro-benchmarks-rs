@@ -1,8 +1,8 @@
 //! OSU MPI Scatter Latency Test (v7.5.2)
 //!
 //! Measures scatter latency on the OpenSHMEM UCC scatter
-//! (`openshmem::coll::scatter`, expressed by openshmem as a uniform-block
-//! broadcast); each rank receives its own `msg_size`-byte block.
+//! (`openshmem::coll::scatter`); each rank receives its own `msg_size`-byte
+//! block.
 //!
 //! Requires at least 2 processes.
 //!
@@ -14,7 +14,7 @@
 
 use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::OsUContext;
+use osu_common::runtime::{OsUContext, SymBuffer};
 use osu_common::timing::Wtime;
 use std::io;
 use std::process;
@@ -32,8 +32,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     }
 
     let max_buf_size = args.max_message_size;
-    let mut sendbuf = vec![0u8; max_buf_size * size];
-    let mut recvbuf = vec![0u8; args.max_message_size];
+    let mut sendbuf = SymBuffer::alloc(max_buf_size * size);
+    let mut recvbuf = SymBuffer::alloc(args.max_message_size);
 
     ctx.barrier();
 
@@ -48,18 +48,13 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             }
         }
 
-        // Only the root contributes the full scatter source
-        let root_send: &[u8] = if rank == 0 {
-            &sendbuf[..msg_size * size]
-        } else {
-            &[]
-        };
-        let recv_slice = &mut recvbuf[..msg_size];
-
         // Warmup iterations
         for _ in 0..skip {
-            let block = ctx.scatter(root_send, msg_size, 0);
-            recv_slice.copy_from_slice(&block);
+            ctx.scatter(
+                sendbuf.sym(0..msg_size * size),
+                recvbuf.sym_mut(0..msg_size),
+                0,
+            );
             ctx.barrier();
         }
 
@@ -68,9 +63,12 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            let block = ctx.scatter(root_send, msg_size, 0);
+            ctx.scatter(
+                sendbuf.sym(0..msg_size * size),
+                recvbuf.sym_mut(0..msg_size),
+                0,
+            );
             let elapsed_us = t_start.elapsed_us();
-            recv_slice.copy_from_slice(&block);
             ctx.barrier();
             timer += elapsed_us;
         }
@@ -95,7 +93,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init();
+    let ctx = OsUContext::init_for_collective(args.max_message_size);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {

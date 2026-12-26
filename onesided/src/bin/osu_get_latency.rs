@@ -14,10 +14,11 @@
 //! prterun -np 2 ./target/release/osu_get_latency
 //! ```
 
+use openshmem::addr::SymAddr;
 use openshmem::rma;
 use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::{OsUContext, SymWindow};
+use osu_common::runtime::{OsUContext, SymBuffer};
 use osu_common::timing::{TimingResult, Wtime};
 use std::io;
 use std::process;
@@ -25,7 +26,7 @@ use std::process;
 /// Run the Get latency benchmark.
 ///
 /// Rank 0 gets from Rank 1's symmetric window; Rank 1 is passive.
-fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
+fn run_benchmark(ctx: &OsUContext, win: &SymBuffer, args: &CliArgs) {
     let rank = ctx.rank();
     let size = ctx.size();
 
@@ -37,7 +38,9 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     }
 
     let partner = 1 - rank;
-    let source = win.offset();
+    let source = win.addr();
+
+    let mut recv_buf = SymBuffer::alloc(args.max_message_size);
 
     for msg_size in message_sizes(args) {
         let iterations = args.get_iterations(BenchClass::Latency, msg_size);
@@ -48,7 +51,7 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
         // Skip warmup iterations
         for _ in 0..skip {
             if rank == 0 {
-                do_get(partner, source, msg_size);
+                do_get(partner, source, &mut recv_buf[..msg_size]);
             }
         }
 
@@ -60,7 +63,7 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
         for _ in 0..iterations {
             let start = Wtime::new();
             if rank == 0 {
-                do_get(partner, source, msg_size);
+                do_get(partner, source, &mut recv_buf[..msg_size]);
             }
             let elapsed = start.elapsed_us();
             result.add(elapsed);
@@ -86,18 +89,18 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     }
 }
 
-/// Blocking get of `len` bytes from the partner's window at `source`.
-fn do_get(partner: usize, source: usize, len: usize) {
-    let _ = rma::getmem(partner, source, len).expect("shmem getmem");
+/// Blocking get from the partner's window at `source` into `buf`.
+fn do_get(partner: usize, source: SymAddr, buf: &mut [u8]) {
+    rma::getmem(partner, source, buf).expect("shmem getmem");
 }
 
 fn main() {
     let args = CliArgs::parse();
 
-    // The symmetric window must hold the largest message
+    // The window and the local buffer must each hold the largest message
     let window_bytes = args.max_message_size;
-    let ctx = OsUContext::init_with_heap(window_bytes);
-    let win = SymWindow::alloc(window_bytes);
+    let ctx = OsUContext::init_with_heap(2 * window_bytes);
+    let win = SymBuffer::alloc(window_bytes);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {

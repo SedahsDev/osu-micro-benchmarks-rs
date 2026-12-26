@@ -39,21 +39,19 @@ require a PMIx launcher (`PMIX_RANK` must be set — the context fails loudly
 otherwise, like gups-rs) and `OsUContext::init` wraps `openshmem::init`.
 Drop of the context runs `openshmem::finalize` (fence-ordered teardown).
 
-One-sided benchmarks allocate their RMA target windows from the OpenSHMEM
-symmetric heap (`symheap::malloc` + `malloc_local_ptr`) and address peers by
-byte offset. `OsUContext::init_with_heap` reserves the heap
-(`SHMEM_SYMMETRIC_SIZE`) and selects UCX-allocated segments
-(`SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx`) so the windows are reachable
-cross-process on transports without RDMA; explicit user settings are honored.
+All message buffers are in the OpenSHMEM symmetric heap and page-aligned, like the
+C reference's (`SymBuffer`). openshmem-rs works on them directly, so no timed loop
+copies or allocates message data. One-sided benchmarks address a peer's copy by
+symmetric address. The context selects UCX-allocated segments
+(`SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx`), which are reachable across processes on
+transports without RDMA, and sizes the heap (`SHMEM_SYMMETRIC_SIZE`) for the largest
+message (`-M`). For collectives it makes room for 32 ranks; set
+`SHMEM_SYMMETRIC_SIZE` yourself for more. Explicit settings are honored, but a heap
+that is too small is enlarged.
 
-Collectives map onto `openshmem::coll` (barrier, broadcast, allgather
-`collect`, gather, scatter, alltoall, plus the `_nb` variants). openshmem's
-reduction-taking entry points (`reduce`/`reduce_rooted`/`reduce_scatter`)
-take a `ucc::UccReductionOp` operand that openshmem does not re-export, and
-this workspace must not name the binding crates — so reductions are
-expressed over the nameable surface (allgather/gather + local byte-wise SUM),
-the same expression the previous tag fallback used. When openshmem re-exports
-its reduction-op enum, these map 1:1 onto the native operations.
+Collectives map onto `openshmem::coll`, including the reductions. The reduce and
+allreduce benchmarks reduce in place, like `MPI_IN_PLACE`, because `openshmem::coll`
+has no separate source for them. The C reference uses separate buffers by default.
 
 ## Status (truthful snapshot)
 
@@ -72,7 +70,7 @@ logic on the OpenSHMEM surface.
 
 | Class | Status |
 |---|---|
-| put/get latency & bandwidth (incl. bidirectional, non-blocking request windows) | Implemented on `openshmem::rma` + symmetric-heap windows |
+| put/get latency & bandwidth (incl. bidirectional, non-blocking request windows) | Implemented on `openshmem::rma` + symmetric-heap buffers |
 | acc / fop / cas / get_acc latency | Implemented on `openshmem::rma` remote atomics (`atomic_add` / `atomic_fadd` / `atomic_cswap`) |
 
 ### Point-to-point, congestion, startup

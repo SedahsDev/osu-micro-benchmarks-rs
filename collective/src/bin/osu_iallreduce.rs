@@ -5,8 +5,8 @@
 //! the overall, compute and pure communication time in microseconds and the
 //! overlap in percent. See `osu_common::nbc::run`.
 //!
-//! Each rank contributes `size` bytes, and the timed wait includes the local
-//! byte-wise SUM.
+//! Each rank contributes `size` bytes. The byte-wise SUM is in place, like
+//! `MPI_IN_PLACE`.
 //!
 //! Requires at least 2 processes.
 //!
@@ -17,14 +17,12 @@
 //! ```
 use osu_common::cli::message_sizes;
 use osu_common::nbc;
-use osu_common::runtime::sum_blocks;
 
 fn main() {
     nbc::run(
         "Non-blocking Allreduce",
         |_, args| message_sizes(args),
-        |ctx, size| vec![(ctx.rank() + 1) as u8; size],
-        |ctx, buf, _| ctx.iallreduce(buf),
-        |ctx, request, size| sum_blocks(&request.result::<u8>(), size, ctx.size()),
+        |_, size| (0, size),
+        |ctx, _, values| ctx.iallreduce_sum(values),
     );
 }

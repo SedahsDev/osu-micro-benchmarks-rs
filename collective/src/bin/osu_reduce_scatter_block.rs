@@ -1,11 +1,7 @@
 //! OSU MPI Reduce_scatter_block Latency Test (v7.5.2)
 //!
-//! Measures reduce-scatter latency with uniform blocks. openshmem's
-//! reduction-taking entry points are not nameable from this workspace
-//! (their `UccReductionOp` operand is not re-exported by openshmem), so
-//! the operation is expressed as an allgather plus a local byte-wise
-//! SUM, keeping this rank's block — the same expression the previous
-//! tag fallback used.
+//! Measures reduce-scatter latency with a byte-wise SUM and uniform blocks on the
+//! OpenSHMEM UCC reduce-scatter (`openshmem::coll::reduce_scatter`).
 //!
 //! Requires at least 2 processes. `msg_size` must be divisible by the
 //! number of processes.
@@ -17,7 +13,7 @@
 //! ```
 use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::OsUContext;
+use osu_common::runtime::{OsUContext, SymBuffer};
 use osu_common::timing::Wtime;
 use std::io;
 use std::process;
@@ -34,9 +30,9 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         process::exit(1);
     }
 
-    let mut sendbuf = vec![0u8; args.max_message_size];
+    let mut sendbuf = SymBuffer::alloc(args.max_message_size);
     let recv_per_rank = args.max_message_size / size;
-    let mut recvbuf = vec![0u8; recv_per_rank];
+    let mut recvbuf = SymBuffer::alloc(recv_per_rank);
 
     ctx.barrier();
 
@@ -56,13 +52,9 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
             *item = (rank + 1) as u8;
         }
 
-        let send_slice = &sendbuf[..msg_size];
-        let recv_slice = &mut recvbuf[..per_rank];
-
         // Warmup iterations
         for _ in 0..skip {
-            let block = ctx.reduce_scatter_sum_u8(send_slice);
-            recv_slice.copy_from_slice(&block);
+            ctx.reduce_scatter_sum(sendbuf.sym(0..msg_size), recvbuf.sym_mut(0..per_rank));
             ctx.barrier();
         }
 
@@ -71,9 +63,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         // Timed iterations
         for _ in 0..iterations {
             let t_start = Wtime::new();
-            let block = ctx.reduce_scatter_sum_u8(send_slice);
+            ctx.reduce_scatter_sum(sendbuf.sym(0..msg_size), recvbuf.sym_mut(0..per_rank));
             let elapsed_us = t_start.elapsed_us();
-            recv_slice.copy_from_slice(&block);
             ctx.barrier();
             timer += elapsed_us;
         }
@@ -98,7 +89,7 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
 fn main() {
     let args = CliArgs::parse();
 
-    let ctx = OsUContext::init();
+    let ctx = OsUContext::init_for_collective(args.max_message_size);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {

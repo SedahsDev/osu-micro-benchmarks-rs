@@ -20,8 +20,7 @@ fn main() {
     nbc::run(
         "Non-blocking Barrier",
         |_, _| vec![0],
-        |_, _| Vec::new(),
+        |_, _| (0, 0),
         |ctx, _, _| ctx.ibarrier(),
-        |_, _, _| (),
     );
 }

@@ -24,7 +24,7 @@
 use openshmem::rma;
 use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
-use osu_common::runtime::{OsUContext, SymWindow};
+use osu_common::runtime::{OsUContext, SymBuffer};
 use osu_common::timing::{TimingResult, Wtime};
 use std::io;
 use std::process;
@@ -33,7 +33,7 @@ use std::process;
 ///
 /// Rank 0 get-accumulates into Rank 1's symmetric window, storing the old
 /// remote values; Rank 1 is passive.
-fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
+fn run_benchmark(ctx: &OsUContext, win: &SymBuffer, args: &CliArgs) {
     let rank = ctx.rank();
     let size = ctx.size();
 
@@ -45,7 +45,6 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     }
 
     let partner = 1 - rank;
-    let target = win.offset();
 
     for msg_size in message_sizes(args) {
         let iterations = args.get_iterations(BenchClass::Latency, msg_size);
@@ -61,7 +60,7 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
         // Skip warmup iterations
         for _ in 0..skip {
             if rank == 0 {
-                do_get_acc(partner, target, &send_buf, &mut compare_buf);
+                do_get_acc(partner, win, &send_buf, &mut compare_buf);
             }
         }
 
@@ -73,7 +72,7 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
         for _ in 0..iterations {
             let start = Wtime::new();
             if rank == 0 {
-                do_get_acc(partner, target, &send_buf, &mut compare_buf);
+                do_get_acc(partner, win, &send_buf, &mut compare_buf);
             }
             let elapsed = start.elapsed_us();
             result.add(elapsed);
@@ -108,7 +107,7 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
 // first: older toolchains reject the bare scoped allow).
 #[allow(unknown_lints)]
 #[allow(clippy::chunks_exact_to_as_chunks)]
-fn do_get_acc(partner: usize, target: usize, buf: &[u8], old_values: &mut [u8]) {
+fn do_get_acc(partner: usize, win: &SymBuffer, buf: &[u8], old_values: &mut [u8]) {
     if buf.is_empty() {
         return;
     }
@@ -116,8 +115,8 @@ fn do_get_acc(partner: usize, target: usize, buf: &[u8], old_values: &mut [u8]) 
     let remainder = chunks.remainder();
     for (i, chunk) in chunks.enumerate() {
         let operand = u64::from_le_bytes(chunk.try_into().unwrap());
-        let old =
-            rma::atomic_fadd::<u64>(partner, target + i * 8, operand).expect("shmem atomic_fadd");
+        let old = rma::atomic_fadd::<u64>(partner, win.addr_at(i * 8), operand)
+            .expect("shmem atomic_fadd");
         if old_values.len() >= (i + 1) * 8 {
             old_values[i * 8..(i + 1) * 8].copy_from_slice(&old.to_le_bytes());
         }
@@ -127,8 +126,8 @@ fn do_get_acc(partner: usize, target: usize, buf: &[u8], old_values: &mut [u8]) 
         padded[..remainder.len()].copy_from_slice(remainder);
         let operand = u64::from_le_bytes(padded);
         let offset = buf.len() / 8 * 8;
-        let old =
-            rma::atomic_fadd::<u64>(partner, target + offset, operand).expect("shmem atomic_fadd");
+        let old = rma::atomic_fadd::<u64>(partner, win.addr_at(offset), operand)
+            .expect("shmem atomic_fadd");
         if old_values.len() >= offset + remainder.len() {
             old_values[offset..offset + remainder.len()]
                 .copy_from_slice(&old.to_le_bytes()[..remainder.len()]);
@@ -142,7 +141,7 @@ fn main() {
     // The symmetric window must hold the largest message
     let window_bytes = args.max_message_size;
     let ctx = OsUContext::init_with_heap(window_bytes);
-    let win = SymWindow::alloc(window_bytes);
+    let win = SymBuffer::alloc(window_bytes);
 
     // Print header (only rank 0)
     if ctx.rank() == 0 {
