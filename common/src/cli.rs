@@ -10,16 +10,31 @@ pub const DEFAULT_MIN_MSG_SIZE: usize = 1;
 pub const DEFAULT_MAX_MSG_SIZE: usize = 1_048_576;
 /// Message size increment (multiply by this each step). Default: 2
 pub const DEFAULT_MSG_SIZE_INCR: usize = 2;
-/// Iterations for small messages. Default: 10000
-pub const DEFAULT_ITERATIONS_SMALL: usize = 10_000;
-/// Iterations for large messages. Default: 1000
-pub const DEFAULT_ITERATIONS_LARGE: usize = 1_000;
-/// Skip (warmup) iterations for small messages. Default: 100
-pub const DEFAULT_SKIP_SMALL: usize = 100;
-/// Skip (warmup) iterations for large messages. Default: 10
-pub const DEFAULT_SKIP_LARGE: usize = 10;
 /// Cutoff between small and large message sizes. Default: 8192
 pub const LARGE_MESSAGE_SIZE: usize = 8192;
+
+/// The kind of benchmark, which sets the default iteration counts. They are
+/// those of the C reference (`LAT_*`, `BW_*` and `COLL_*` in `osu_util.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchClass {
+    Latency,
+    Bandwidth,
+    Collective,
+}
+
+impl BenchClass {
+    /// Default iterations and warmup iterations for a message size.
+    fn counts(self, msg_size: usize) -> (usize, usize) {
+        match (self, msg_size > LARGE_MESSAGE_SIZE) {
+            (Self::Latency, false) => (10_000, 100),
+            (Self::Latency, true) => (1_000, 10),
+            (Self::Bandwidth, false) => (100, 10),
+            (Self::Bandwidth, true) => (20, 2),
+            (Self::Collective, false) => (1_000, 100),
+            (Self::Collective, true) => (100, 10),
+        }
+    }
+}
 
 /// Accelerator type matching C reference.
 #[derive(Debug, Clone, Copy, Default, ValueEnum, PartialEq)]
@@ -54,7 +69,7 @@ pub enum MpiDataType {
     disable_version_flag = true
 )]
 pub struct CliArgs {
-    /// Minimum message size (bytes), or MIN:MAX:INCR format
+    /// Minimum message size (bytes)
     #[arg(short = 'm', long = "message-size", default_value_t = 1)]
     pub min_message_size: usize,
 
@@ -62,7 +77,7 @@ pub struct CliArgs {
     #[arg(short = 'M', long = "max-message-size", default_value_t = 1_048_576)]
     pub max_message_size: usize,
 
-    /// Number of iterations for timing [default: 10000, or 1000 above 8192 bytes]
+    /// Number of iterations for timing [default: as in OSU 7.5.2, fewer above 8192 bytes]
     #[arg(short = 'i', long = "iterations", value_parser = parse_iterations)]
     pub iterations: Option<usize>,
 
@@ -70,7 +85,7 @@ pub struct CliArgs {
     #[arg(short = 'e', long = "increment", default_value_t = 2, value_parser = parse_increment)]
     pub message_size_incr: usize,
 
-    /// Number of warmup iterations to skip before timing [default: 100, or 10 above 8192 bytes]
+    /// Number of warmup iterations to skip before timing [default: as in OSU 7.5.2, fewer above 8192 bytes]
     #[arg(short = 'x', long = "skip")]
     pub skip: Option<usize>,
 
@@ -255,21 +270,13 @@ impl CliArgs {
 
     /// Get iterations for a given message size (small vs large cutoff). A value
     /// from the command line applies to all sizes, as in the C reference.
-    pub fn get_iterations(&self, msg_size: usize) -> usize {
-        self.iterations.unwrap_or(if msg_size > LARGE_MESSAGE_SIZE {
-            DEFAULT_ITERATIONS_LARGE
-        } else {
-            DEFAULT_ITERATIONS_SMALL
-        })
+    pub fn get_iterations(&self, class: BenchClass, msg_size: usize) -> usize {
+        self.iterations.unwrap_or(class.counts(msg_size).0)
     }
 
     /// Get skip count for a given message size, like [`Self::get_iterations`].
-    pub fn get_skip(&self, msg_size: usize) -> usize {
-        self.skip.unwrap_or(if msg_size > LARGE_MESSAGE_SIZE {
-            DEFAULT_SKIP_LARGE
-        } else {
-            DEFAULT_SKIP_SMALL
-        })
+    pub fn get_skip(&self, class: BenchClass, msg_size: usize) -> usize {
+        self.skip.unwrap_or(class.counts(msg_size).1)
     }
 }
 
@@ -336,17 +343,29 @@ mod tests {
         assert_eq!(message_sizes(&args).last(), Some(&(1 << (usize::BITS - 1))));
     }
 
+    /// `LAT_*`, `BW_*` and `COLL_*` in the C reference's `osu_util.h`.
     #[test]
-    fn large_messages_use_fewer_iterations_by_default() {
+    fn default_counts_are_those_of_the_c_reference() {
+        use BenchClass::*;
         let args = CliArgs::parse_from(["bin"]);
-        let counts = |size| (args.get_iterations(size), args.get_skip(size));
-        assert_eq!(counts(LARGE_MESSAGE_SIZE), (10_000, 100));
-        assert_eq!(counts(LARGE_MESSAGE_SIZE + 1), (1_000, 10));
+        for (class, small, large) in [
+            (Latency, (10_000, 100), (1_000, 10)),
+            (Bandwidth, (100, 10), (20, 2)),
+            (Collective, (1_000, 100), (100, 10)),
+        ] {
+            let counts = |size| (args.get_iterations(class, size), args.get_skip(class, size));
+            assert_eq!(counts(LARGE_MESSAGE_SIZE), small, "{class:?}");
+            assert_eq!(counts(LARGE_MESSAGE_SIZE + 1), large, "{class:?}");
+        }
+    }
 
-        // An explicit count applies to all sizes.
+    #[test]
+    fn explicit_counts_apply_to_all_sizes() {
         let args = CliArgs::parse_from(["bin", "-i", "7", "-x", "0"]);
         for size in [1, LARGE_MESSAGE_SIZE + 1] {
-            assert_eq!((args.get_iterations(size), args.get_skip(size)), (7, 0));
+            let class = BenchClass::Collective;
+            let counts = (args.get_iterations(class, size), args.get_skip(class, size));
+            assert_eq!(counts, (7, 0));
         }
     }
 

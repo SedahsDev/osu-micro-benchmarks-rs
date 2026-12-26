@@ -1,6 +1,6 @@
 //! The measurement loop shared by the non-blocking collective benchmarks.
 
-use crate::cli::CliArgs;
+use crate::cli::{BenchClass, CliArgs, LARGE_MESSAGE_SIZE};
 use crate::output::{self, BenchmarkType};
 use crate::runtime::{OsUContext, OsURequest};
 use crate::timing::Wtime;
@@ -41,8 +41,15 @@ pub fn run<T>(
     }
 
     for size in sizes(&ctx, &args) {
-        let iterations = args.get_iterations(size);
-        let skip = args.get_skip(size);
+        // The C reference uses the counts for large messages for the barrier,
+        // which has no size
+        let count_size = if size == 0 {
+            LARGE_MESSAGE_SIZE + 1
+        } else {
+            size
+        };
+        let iterations = args.get_iterations(BenchClass::Collective, count_size);
+        let skip = args.get_skip(BenchClass::Collective, count_size);
         let mut buf = buffer(&ctx, size);
 
         let mut timer: f64 = 0.0;

@@ -12,7 +12,7 @@
 //! prterun -np 2 ./target/release/osu_barrier
 //! ```
 
-use osu_common::cli::CliArgs;
+use osu_common::cli::{BenchClass, CliArgs};
 use osu_common::output::{self, BenchmarkType};
 use osu_common::runtime::OsUContext;
 use osu_common::timing::Wtime;
@@ -30,8 +30,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         process::exit(1);
     }
 
-    let iterations = args.get_iterations(0);
-    let skip = args.get_skip(0);
+    let iterations = args.get_iterations(BenchClass::Collective, 0);
+    let skip = args.get_skip(BenchClass::Collective, 0);
 
     // Barrier so all processes are ready
     ctx.barrier();

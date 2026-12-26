@@ -14,7 +14,7 @@
 //! prterun -np 2 ./target/release/osu_bcast
 //! ```
 
-use osu_common::cli::{CliArgs, message_sizes};
+use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
 use osu_common::runtime::OsUContext;
 use osu_common::timing::Wtime;
@@ -41,8 +41,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
     ctx.barrier();
 
     for msg_size in message_sizes(args) {
-        let iterations = args.get_iterations(msg_size);
-        let skip = args.get_skip(msg_size);
+        let iterations = args.get_iterations(BenchClass::Collective, msg_size);
+        let skip = args.get_skip(BenchClass::Collective, msg_size);
 
         // Initialize the root's buffer (in-place broadcast source)
         if rank == 0 {

@@ -30,10 +30,8 @@ fn main() {
         |ctx, size| vec![(ctx.rank() + 1) as u8; size],
         |ctx, buf, _| ctx.ireduce_scatter(buf),
         |ctx, request, size| {
-            // Local byte-wise SUM, keeping this rank's block
-            let reduced = sum_blocks(&request.result::<u8>(), size, ctx.size());
-            let block = size / ctx.size();
-            reduced[ctx.rank() * block..][..block].to_vec()
+            // Local byte-wise SUM. This rank's block is a slice of it
+            sum_blocks(&request.result::<u8>(), size, ctx.size())
         },
     );
 }

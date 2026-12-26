@@ -19,7 +19,7 @@
 //! ```
 
 use openshmem::rma;
-use osu_common::cli::{CliArgs, message_sizes};
+use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
 use osu_common::runtime::{OsUContext, SymWindow};
 use osu_common::timing::{TimingResult, Wtime};
@@ -45,8 +45,8 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     let target = win.offset();
 
     for msg_size in message_sizes(args) {
-        let iterations = args.get_iterations(msg_size);
-        let skip = args.get_skip(msg_size);
+        let iterations = args.get_iterations(BenchClass::Latency, msg_size);
+        let skip = args.get_skip(BenchClass::Latency, msg_size);
 
         // Allocate send buffer with a pattern
         let mut send_buf = vec![0u8; msg_size];
