@@ -62,17 +62,17 @@ pub struct CliArgs {
     #[arg(short = 'M', long = "max-message-size", default_value_t = 1_048_576)]
     pub max_message_size: usize,
 
-    /// Number of iterations for timing
-    #[arg(short = 'i', long = "iterations", default_value_t = 10_000)]
-    pub iterations: usize,
+    /// Number of iterations for timing [default: 10000, or 1000 above 8192 bytes]
+    #[arg(short = 'i', long = "iterations", value_parser = parse_iterations)]
+    pub iterations: Option<usize>,
 
     /// Message size increment (multiplier)
-    #[arg(short = 'e', long = "increment", default_value_t = 2)]
+    #[arg(short = 'e', long = "increment", default_value_t = 2, value_parser = parse_increment)]
     pub message_size_incr: usize,
 
-    /// Number of warmup iterations to skip before timing
-    #[arg(short = 'x', long = "skip", default_value_t = 100)]
-    pub skip: usize,
+    /// Number of warmup iterations to skip before timing [default: 100, or 10 above 8192 bytes]
+    #[arg(short = 'x', long = "skip")]
+    pub skip: Option<usize>,
 
     /// Enable DDT (Derived Data Types) support
     #[arg(short = 'd', long = "ddt")]
@@ -253,37 +253,55 @@ impl CliArgs {
         Self::parse_from(std::env::args_os())
     }
 
-    /// Get iterations for a given message size (small vs large cutoff).
-    pub fn get_iterations(&self, _msg_size: usize) -> usize {
-        self.iterations
+    /// Get iterations for a given message size (small vs large cutoff). A value
+    /// from the command line applies to all sizes, as in the C reference.
+    pub fn get_iterations(&self, msg_size: usize) -> usize {
+        self.iterations.unwrap_or(if msg_size > LARGE_MESSAGE_SIZE {
+            DEFAULT_ITERATIONS_LARGE
+        } else {
+            DEFAULT_ITERATIONS_SMALL
+        })
     }
 
-    /// Get skip count for a given message size.
-    pub fn get_skip(&self, _msg_size: usize) -> usize {
-        self.skip
+    /// Get skip count for a given message size, like [`Self::get_iterations`].
+    pub fn get_skip(&self, msg_size: usize) -> usize {
+        self.skip.unwrap_or(if msg_size > LARGE_MESSAGE_SIZE {
+            DEFAULT_SKIP_LARGE
+        } else {
+            DEFAULT_SKIP_SMALL
+        })
+    }
+}
+
+/// A timing average needs at least one iteration.
+fn parse_iterations(value: &str) -> Result<usize, String> {
+    parse_at_least(1, value)
+}
+
+/// Sizes would never grow with a smaller multiplier.
+fn parse_increment(value: &str) -> Result<usize, String> {
+    parse_at_least(2, value)
+}
+
+fn parse_at_least(min: usize, value: &str) -> Result<usize, String> {
+    match value.parse() {
+        Ok(value) if value >= min => Ok(value),
+        Ok(_) => Err(format!("must be at least {min}")),
+        Err(error) => Err(error.to_string()),
     }
 }
 
 /// Generate the list of message sizes to benchmark, from min to max using the increment.
 ///
-/// Logic matches the C reference and most existing implementations:
+/// Logic matches the C reference:
 /// - Start at min_message_size (clamped to at least 1 byte — the
 ///   collectives reject empty buffers, so size 0 would panic).
-/// - While <= max: push current size, then grow.
-/// - Exponential growth (multiplication) for sizes <= LARGE_MESSAGE_SIZE.
-/// - Linear growth (addition) for larger sizes (prevents explosion at high MB sizes).
+/// - While <= max: push current size, then multiply it by the increment.
 pub fn message_sizes(args: &CliArgs) -> Vec<usize> {
-    let mut sizes = Vec::new();
-    let mut size = args.min_message_size.max(1);
-    while size <= args.max_message_size {
-        sizes.push(size);
-        if size <= LARGE_MESSAGE_SIZE {
-            size *= args.message_size_incr;
-        } else {
-            size += args.message_size_incr;
-        }
-    }
-    sizes
+    let first = args.min_message_size.max(1);
+    std::iter::successors(Some(first), |size| size.checked_mul(args.message_size_incr))
+        .take_while(|size| *size <= args.max_message_size)
+        .collect()
 }
 
 #[cfg(test)]
@@ -297,5 +315,45 @@ mod tests {
     fn message_sizes_clamps_zero_min_to_one() {
         let args = CliArgs::parse_from(["bin", "-m", "0", "-M", "8", "-e", "2"]);
         assert_eq!(message_sizes(&args), vec![1, 2, 4, 8]);
+    }
+
+    /// The default range has one size per power of two, also above
+    /// `LARGE_MESSAGE_SIZE`.
+    #[test]
+    fn message_sizes_keep_doubling_up_to_the_maximum() {
+        let args = CliArgs::parse_from(["bin"]);
+        let expected: Vec<usize> = (0..=20).map(|power| 1 << power).collect();
+        assert_eq!(message_sizes(&args), expected);
+
+        let args = CliArgs::parse_from(["bin", "-m", "3", "-M", "50000", "-e", "10"]);
+        assert_eq!(message_sizes(&args), vec![3, 30, 300, 3000, 30000]);
+    }
+
+    #[test]
+    fn message_sizes_stop_before_they_overflow() {
+        let max = usize::MAX.to_string();
+        let args = CliArgs::parse_from(["bin", "-M", &max]);
+        assert_eq!(message_sizes(&args).last(), Some(&(1 << (usize::BITS - 1))));
+    }
+
+    #[test]
+    fn large_messages_use_fewer_iterations_by_default() {
+        let args = CliArgs::parse_from(["bin"]);
+        let counts = |size| (args.get_iterations(size), args.get_skip(size));
+        assert_eq!(counts(LARGE_MESSAGE_SIZE), (10_000, 100));
+        assert_eq!(counts(LARGE_MESSAGE_SIZE + 1), (1_000, 10));
+
+        // An explicit count applies to all sizes.
+        let args = CliArgs::parse_from(["bin", "-i", "7", "-x", "0"]);
+        for size in [1, LARGE_MESSAGE_SIZE + 1] {
+            assert_eq!((args.get_iterations(size), args.get_skip(size)), (7, 0));
+        }
+    }
+
+    #[test]
+    fn values_that_cannot_be_measured_are_refused() {
+        for bad in [["bin", "-i", "0"], ["bin", "-e", "0"], ["bin", "-e", "1"]] {
+            assert!(CliArgs::try_parse_from(bad).is_err(), "{bad:?}");
+        }
     }
 }

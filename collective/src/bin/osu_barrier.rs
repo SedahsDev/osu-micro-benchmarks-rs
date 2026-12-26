@@ -30,8 +30,8 @@ fn run_benchmark(ctx: &OsUContext, args: &CliArgs) {
         process::exit(1);
     }
 
-    let iterations = args.iterations;
-    let skip = args.skip;
+    let iterations = args.get_iterations(0);
+    let skip = args.get_skip(0);
 
     // Barrier so all processes are ready
     ctx.barrier();

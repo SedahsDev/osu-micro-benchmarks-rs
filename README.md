@@ -95,6 +95,7 @@ prterun -np 2 ./target/release/osu_put_latency
 ```
 
 CLI options match OSU-style flags where implemented (see each binary `--help`).
+Message sizes double from `-m` (1 byte) to `-M` (1 MiB).
 
 ## License
 

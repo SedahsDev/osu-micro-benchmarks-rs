@@ -2,6 +2,16 @@
 
 ## Unreleased (openshmem-only port)
 
+- The non-blocking collective benchmarks measure every message size from `-m`
+  to `-M`. They only measured 8 bytes. `osu_ialltoall` now reports the bytes
+  per peer, and the `osu_ireduce_scatter` pair the bytes per contribution, like
+  the blocking benchmarks. They share one loop, `osu_common::nbc::run`.
+- Message sizes keep multiplying by `-e` above 8192 bytes. They grew by adding
+  it, so a default run of any benchmark had over 500,000 sizes.
+- Without `-i` or `-x`, sizes above 8192 bytes use 1000 iterations and 10
+  warmup iterations, as documented. `CliArgs::iterations` and `skip` are now
+  `Option`; use `get_iterations` and `get_skip`.
+- `-i 0` and an increment below 2 are refused.
 - Ported the workspace to depend **only** on openshmem-rs (onesided +
   collectives scope): `osu-common` wraps `openshmem::init`/`finalize`, the
   symmetric heap, `openshmem::rma`, and `openshmem::coll`. `ucx-sys`, `pmix`,
