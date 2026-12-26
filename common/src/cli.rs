@@ -10,16 +10,31 @@ pub const DEFAULT_MIN_MSG_SIZE: usize = 1;
 pub const DEFAULT_MAX_MSG_SIZE: usize = 1_048_576;
 /// Message size increment (multiply by this each step). Default: 2
 pub const DEFAULT_MSG_SIZE_INCR: usize = 2;
-/// Iterations for small messages. Default: 10000
-pub const DEFAULT_ITERATIONS_SMALL: usize = 10_000;
-/// Iterations for large messages. Default: 1000
-pub const DEFAULT_ITERATIONS_LARGE: usize = 1_000;
-/// Skip (warmup) iterations for small messages. Default: 100
-pub const DEFAULT_SKIP_SMALL: usize = 100;
-/// Skip (warmup) iterations for large messages. Default: 10
-pub const DEFAULT_SKIP_LARGE: usize = 10;
 /// Cutoff between small and large message sizes. Default: 8192
 pub const LARGE_MESSAGE_SIZE: usize = 8192;
+
+/// The kind of benchmark, which sets the default iteration counts. They are
+/// those of the C reference (`LAT_*`, `BW_*` and `COLL_*` in `osu_util.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchClass {
+    Latency,
+    Bandwidth,
+    Collective,
+}
+
+impl BenchClass {
+    /// Default iterations and warmup iterations for a message size.
+    fn counts(self, msg_size: usize) -> (usize, usize) {
+        match (self, msg_size > LARGE_MESSAGE_SIZE) {
+            (Self::Latency, false) => (10_000, 100),
+            (Self::Latency, true) => (1_000, 10),
+            (Self::Bandwidth, false) => (100, 10),
+            (Self::Bandwidth, true) => (20, 2),
+            (Self::Collective, false) => (1_000, 100),
+            (Self::Collective, true) => (100, 10),
+        }
+    }
+}
 
 /// Accelerator type matching C reference.
 #[derive(Debug, Clone, Copy, Default, ValueEnum, PartialEq)]
@@ -54,7 +69,7 @@ pub enum MpiDataType {
     disable_version_flag = true
 )]
 pub struct CliArgs {
-    /// Minimum message size (bytes), or MIN:MAX:INCR format
+    /// Minimum message size (bytes)
     #[arg(short = 'm', long = "message-size", default_value_t = 1)]
     pub min_message_size: usize,
 
@@ -62,17 +77,17 @@ pub struct CliArgs {
     #[arg(short = 'M', long = "max-message-size", default_value_t = 1_048_576)]
     pub max_message_size: usize,
 
-    /// Number of iterations for timing
-    #[arg(short = 'i', long = "iterations", default_value_t = 10_000)]
-    pub iterations: usize,
+    /// Number of iterations for timing [default: as in OSU 7.5.2, fewer above 8192 bytes]
+    #[arg(short = 'i', long = "iterations", value_parser = parse_iterations)]
+    pub iterations: Option<usize>,
 
     /// Message size increment (multiplier)
-    #[arg(short = 'e', long = "increment", default_value_t = 2)]
+    #[arg(short = 'e', long = "increment", default_value_t = 2, value_parser = parse_increment)]
     pub message_size_incr: usize,
 
-    /// Number of warmup iterations to skip before timing
-    #[arg(short = 'x', long = "skip", default_value_t = 100)]
-    pub skip: usize,
+    /// Number of warmup iterations to skip before timing [default: as in OSU 7.5.2, fewer above 8192 bytes]
+    #[arg(short = 'x', long = "skip")]
+    pub skip: Option<usize>,
 
     /// Enable DDT (Derived Data Types) support
     #[arg(short = 'd', long = "ddt")]
@@ -253,37 +268,47 @@ impl CliArgs {
         Self::parse_from(std::env::args_os())
     }
 
-    /// Get iterations for a given message size (small vs large cutoff).
-    pub fn get_iterations(&self, _msg_size: usize) -> usize {
-        self.iterations
+    /// Get iterations for a given message size (small vs large cutoff). A value
+    /// from the command line applies to all sizes, as in the C reference.
+    pub fn get_iterations(&self, class: BenchClass, msg_size: usize) -> usize {
+        self.iterations.unwrap_or(class.counts(msg_size).0)
     }
 
-    /// Get skip count for a given message size.
-    pub fn get_skip(&self, _msg_size: usize) -> usize {
-        self.skip
+    /// Get skip count for a given message size, like [`Self::get_iterations`].
+    pub fn get_skip(&self, class: BenchClass, msg_size: usize) -> usize {
+        self.skip.unwrap_or(class.counts(msg_size).1)
+    }
+}
+
+/// A timing average needs at least one iteration.
+fn parse_iterations(value: &str) -> Result<usize, String> {
+    parse_at_least(1, value)
+}
+
+/// Sizes would never grow with a smaller multiplier.
+fn parse_increment(value: &str) -> Result<usize, String> {
+    parse_at_least(2, value)
+}
+
+fn parse_at_least(min: usize, value: &str) -> Result<usize, String> {
+    match value.parse() {
+        Ok(value) if value >= min => Ok(value),
+        Ok(_) => Err(format!("must be at least {min}")),
+        Err(error) => Err(error.to_string()),
     }
 }
 
 /// Generate the list of message sizes to benchmark, from min to max using the increment.
 ///
-/// Logic matches the C reference and most existing implementations:
+/// Logic matches the C reference:
 /// - Start at min_message_size (clamped to at least 1 byte — the
 ///   collectives reject empty buffers, so size 0 would panic).
-/// - While <= max: push current size, then grow.
-/// - Exponential growth (multiplication) for sizes <= LARGE_MESSAGE_SIZE.
-/// - Linear growth (addition) for larger sizes (prevents explosion at high MB sizes).
+/// - While <= max: push current size, then multiply it by the increment.
 pub fn message_sizes(args: &CliArgs) -> Vec<usize> {
-    let mut sizes = Vec::new();
-    let mut size = args.min_message_size.max(1);
-    while size <= args.max_message_size {
-        sizes.push(size);
-        if size <= LARGE_MESSAGE_SIZE {
-            size *= args.message_size_incr;
-        } else {
-            size += args.message_size_incr;
-        }
-    }
-    sizes
+    let first = args.min_message_size.max(1);
+    std::iter::successors(Some(first), |size| size.checked_mul(args.message_size_incr))
+        .take_while(|size| *size <= args.max_message_size)
+        .collect()
 }
 
 #[cfg(test)]
@@ -297,5 +322,57 @@ mod tests {
     fn message_sizes_clamps_zero_min_to_one() {
         let args = CliArgs::parse_from(["bin", "-m", "0", "-M", "8", "-e", "2"]);
         assert_eq!(message_sizes(&args), vec![1, 2, 4, 8]);
+    }
+
+    /// The default range has one size per power of two, also above
+    /// `LARGE_MESSAGE_SIZE`.
+    #[test]
+    fn message_sizes_keep_doubling_up_to_the_maximum() {
+        let args = CliArgs::parse_from(["bin"]);
+        let expected: Vec<usize> = (0..=20).map(|power| 1 << power).collect();
+        assert_eq!(message_sizes(&args), expected);
+
+        let args = CliArgs::parse_from(["bin", "-m", "3", "-M", "50000", "-e", "10"]);
+        assert_eq!(message_sizes(&args), vec![3, 30, 300, 3000, 30000]);
+    }
+
+    #[test]
+    fn message_sizes_stop_before_they_overflow() {
+        let max = usize::MAX.to_string();
+        let args = CliArgs::parse_from(["bin", "-M", &max]);
+        assert_eq!(message_sizes(&args).last(), Some(&(1 << (usize::BITS - 1))));
+    }
+
+    /// `LAT_*`, `BW_*` and `COLL_*` in the C reference's `osu_util.h`.
+    #[test]
+    fn default_counts_are_those_of_the_c_reference() {
+        use BenchClass::*;
+        let args = CliArgs::parse_from(["bin"]);
+        for (class, small, large) in [
+            (Latency, (10_000, 100), (1_000, 10)),
+            (Bandwidth, (100, 10), (20, 2)),
+            (Collective, (1_000, 100), (100, 10)),
+        ] {
+            let counts = |size| (args.get_iterations(class, size), args.get_skip(class, size));
+            assert_eq!(counts(LARGE_MESSAGE_SIZE), small, "{class:?}");
+            assert_eq!(counts(LARGE_MESSAGE_SIZE + 1), large, "{class:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_counts_apply_to_all_sizes() {
+        let args = CliArgs::parse_from(["bin", "-i", "7", "-x", "0"]);
+        for size in [1, LARGE_MESSAGE_SIZE + 1] {
+            let class = BenchClass::Collective;
+            let counts = (args.get_iterations(class, size), args.get_skip(class, size));
+            assert_eq!(counts, (7, 0));
+        }
+    }
+
+    #[test]
+    fn values_that_cannot_be_measured_are_refused() {
+        for bad in [["bin", "-i", "0"], ["bin", "-e", "0"], ["bin", "-e", "1"]] {
+            assert!(CliArgs::try_parse_from(bad).is_err(), "{bad:?}");
+        }
     }
 }

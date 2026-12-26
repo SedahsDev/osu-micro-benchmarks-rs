@@ -7,6 +7,7 @@
 pub mod cli;
 pub mod device;
 pub mod libp;
+pub mod nbc;
 pub mod output;
 pub mod runtime;
 pub mod timing;

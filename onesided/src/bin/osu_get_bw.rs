@@ -17,7 +17,7 @@
 //! ```
 
 use openshmem::rma;
-use osu_common::cli::{CliArgs, message_sizes};
+use osu_common::cli::{BenchClass, CliArgs, message_sizes};
 use osu_common::output::{self, BenchmarkType};
 use osu_common::runtime::{OsUContext, SymWindow};
 use osu_common::timing::Wtime;
@@ -44,8 +44,8 @@ fn run_benchmark(ctx: &OsUContext, win: &SymWindow, args: &CliArgs) {
     let base = win.offset();
 
     for msg_size in message_sizes(args) {
-        let iterations = args.get_iterations(msg_size);
-        let skip = args.get_skip(msg_size);
+        let iterations = args.get_iterations(BenchClass::Bandwidth, msg_size);
+        let skip = args.get_skip(BenchClass::Bandwidth, msg_size);
 
         // Skip warmup iterations
         for _ in 0..skip {
