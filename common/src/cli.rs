@@ -93,10 +93,6 @@ pub struct CliArgs {
     #[arg(short = 'd', long = "ddt")]
     pub ddt: bool,
 
-    /// Number of probes
-    #[arg(short = 'n', long = "num-probes", default_value_t = 0)]
-    pub num_probes: usize,
-
     /// Print rate (0 or 1)
     #[arg(short = 'r', long = "print-rate", default_value_t = 0)]
     pub print_rate: usize,
@@ -173,7 +169,7 @@ pub struct CliArgs {
     #[arg(long = "enable-log-validation-dir")]
     pub enable_log_validation_dir: Option<String>,
 
-    /// Print full format listing (MIN/MAX latency in addition to AVERAGE)
+    /// Print full format listing (more columns, for the non-blocking collectives)
     #[arg(short = 'f', long = "full")]
     pub full: bool,
 
@@ -181,8 +177,8 @@ pub struct CliArgs {
     #[arg(short = 'a', long = "array-size", default_value_t = 32)]
     pub array_size: usize,
 
-    /// Number of test calls (for non-blocking collectives)
-    #[arg(short = 't', long = "num-test-calls", default_value_t = 100)]
+    /// Number of test calls during the computation of the non-blocking collectives
+    #[arg(short = 't', long = "num-test-calls", default_value_t = 0)]
     pub num_test_calls: usize,
 
     /// Window size (number of messages before sync)

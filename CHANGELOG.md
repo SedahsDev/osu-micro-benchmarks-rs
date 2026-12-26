@@ -2,6 +2,13 @@
 
 ## Unreleased (openshmem-only port)
 
+- The non-blocking collective benchmarks measure overlap like OSU 7.5.2. They
+  compute between post and wait for as long as the operation takes alone,
+  average over all ranks, and print the C columns. "Overlap" was the total time
+  of rank 0 without any computation. `-f` adds the init, test, wait, minimum
+  and maximum columns.
+- `-t` sets the number of test calls during that computation. It was ignored,
+  and its default is now 0 as in C. `-n`, which was ignored too, is removed.
 - The non-blocking collective benchmarks, except `osu_ibarrier`, measure every
   message size from `-m` to `-M`. They only measured 8 bytes (per process).
   `osu_ialltoall` now reports the bytes per peer, and the

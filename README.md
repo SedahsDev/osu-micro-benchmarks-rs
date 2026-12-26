@@ -98,6 +98,11 @@ CLI options match OSU-style flags where implemented (see each binary `--help`).
 Message sizes go from `-m` (default 1 byte) to `-M` (default 1 MiB), multiplied by
 `-e` (default 2). Default iteration counts are those of OSU 7.5.2.
 
+The `osu_i*` benchmarks print the share of the communication time that can overlap
+with computation. openshmem-rs progresses collectives only inside its calls, so
+use `-t <calls>` to test the request during the computation, and `-f` for all
+columns.
+
 ## License
 
 BSD-style (see `LICENSE`). Upstream OSU benchmarks have their own license; this is an independent Rust reimplementation.
