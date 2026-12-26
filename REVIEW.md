@@ -37,7 +37,7 @@ README tables are **stale** (claim most are stubs). Actual state (from source in
 ### Implemented (✅ — have real run_benchmark + logic)
 - **pt2pt**: osu_latency (full), osu_bw, osu_bibw, osu_mbw_mr, osu_multi_lat, osu_latency_mp/mt, osu_partitioned_latency, + several persistents.
 - **Collective blocking**: allreduce (UCC + UCX fallback with gather+sum), barrier (UCX tag all-to-all), bcast, gather*, scatter*, reduce*, alltoall*, allgatherv* etc. (most or all).
-- **Non-blocking**: ibarrier and many i* (runtime has the methods; binaries like osu_ibarrier implement overlap/CPU/comm/wait/init timing).
+- **Non-blocking**: ibarrier and many i* (runtime has the methods; all share the overlap measurement in `osu_common::nbc`).
 - **Onesided**: All listed (put_latency, get_*, acc_*, bibw, bw, cas, fop) using RMA + flush.
 - **Congestion**: osu_bw_fan_in, osu_bw_fan_out (with shared fan_util).
 - **Others**: Many neighbor_* (some may be partial).

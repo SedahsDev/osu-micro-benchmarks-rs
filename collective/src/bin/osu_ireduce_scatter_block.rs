@@ -2,7 +2,8 @@
 //!
 //! Measures non-blocking collective ireduce_scatter_block latency on the OpenSHMEM UCC
 //! non-blocking collectives (`openshmem::coll` `_nb` variants), reporting
-//! Overlap, CPU, Communication, Wait, and Init times in microseconds.
+//! the overall, compute and pure communication time in microseconds and the
+//! overlap in percent. See `osu_common::nbc::run`.
 //!
 //! Each rank contributes `size` bytes. Sizes that are not divisible by the
 //! number of processes are skipped.
